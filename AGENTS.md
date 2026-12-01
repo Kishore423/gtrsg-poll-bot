@@ -325,13 +325,52 @@ Vercel Cron** for hosting/scheduling.
   webhooks to start Telegram long-polling.
 - After every code change, review both `CLAUDE.md` and `AGENTS.md` and keep them
   aligned. No artificial changelog entries.
-- **Git and CI/CD:** feature/fix branches start from and open pull requests into
-  `dev`; only `dev` may open a pull request into protected `main`. GitHub Actions
-  gates both branches with branch-policy validation, JavaScript syntax checks,
-  unit tests with coverage thresholds, dependency auditing,
-  and CodeQL. Dependabot targets `dev`. Vercel Git integration treats `main` as
-  the production branch and automatically deploys each protected merge; other
-  branches remain preview deployments.
+### Git and CI/CD
+
+Feature branches enter `dev` through a pull request. The required checks are
+**Static checks**, **Unit tests and coverage**, **Integration tests**,
+**Dependency audit**, **Dependency review**, **Secret scan**, **CodeQL analysis**,
+and the Vercel preview check **Vercel**. `dev` requires an up-to-date PR with
+zero approving reviews; admins cannot bypass it. Dependabot targets `dev`.
+
+Every push to `dev` starts `.github/workflows/release.yml`: **E2E tests** use
+the seeded, in-memory preview with a fake Telegram client. Only after they pass
+can **Promote to production** enter the GitHub `production` environment. The
+environment lists Kishore423 and natalielim2911 as required reviewers, allows
+self-review, and permits deployment only from `dev`. GitHub requires approval
+from either listed reviewer, not both. Pending production jobs share a
+non-cancelling concurrency group: a running job continues while a newer pending
+job replaces an older pending job. A guard after approval refuses stale `dev`
+SHAs, because the first job waiting for approval may still hold the running
+concurrency slot. Merge feature PRs into `dev` by squash or rebase: the guard
+rejects merge commits before fast-forwarding `main` to preserve linear history.
+
+After approval, the job verifies `dev` can fast-forward `main`, pulls the Vercel
+production environment, builds, stages a production deployment without assigning
+the live domain, and runs read-only smoke tests. It then promotes that build,
+fast-forwards `main` using the release deploy key, creates an annotated
+`release-YYYY-MM-DD-N` tag, and smoke-tests the live domain. Failure after
+promotion rolls the application back to the deployment that was live immediately
+before it; on the Hobby plan that is the only rollback target. Database
+migrations are not rolled back and must stay backward-compatible. A rollback
+after the Git push leaves `main` ahead of production and requires a separate
+repair. `vercel.json` disables Vercel's automatic deployment from `main`;
+feature and `dev` previews remain enabled.
+
+Repository rulesets lock updates/deletions/force pushes to `main` and creation,
+updates, or deletion of `release-*` tags. Only deploy keys bypass these locks;
+admins cannot update them directly. Break glass: an admin temporarily disables
+the ruleset in GitHub Settings, repairs the release, and re-enables the ruleset.
+
+Local verification: `npm run check`, `npm test`, and `npm run test:coverage`
+(`WEEKLY_CONFIRMATION_TEST_CONTAINER` unset); run `npm run test:integration`
+against a disposable network-isolated PostgreSQL container, `npm run test:e2e`
+against the seeded local preview, and `npm run test:smoke` with `E2E_BASE_URL`
+pointing to an approved deployment. Smoke requests are GET-only and never log
+in. The repository owner must add `VERCEL_TOKEN` to the `production`
+environment, create a Vercel Protection Bypass for Automation secret and add
+`VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, merge the PR into
+`dev`, then approve the first production job while watching it.
 
 ## 2026-08-05 fixes (multi-tenant bugs + deployment sheet)
 
