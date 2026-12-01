@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node scripts/local-readonly-server.js",
     "start:memory": "node src/localServer.js",
+    "start:deno": "node src/denoServer.js",
     "start:readonly": "node scripts/local-readonly-server.js",
     "setup:local-readonly": "node scripts/setup-local-readonly.js",
     "verify:local-readonly": "node scripts/verify-local-readonly.js",

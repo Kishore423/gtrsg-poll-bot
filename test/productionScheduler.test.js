@@ -515,6 +515,52 @@ test('PSA due confirmations are grouped into one batch message', async () => {
   assert.equal(completed[1][2], 99);
 });
 
+test('weekly summary refresh edits the shared message with every claimed day', async () => {
+  const completed = [];
+  const edited = [];
+  const db = {
+    async claimDueConfirmations() {
+      return [
+        {
+          id: 'm1', event_id: 'e1', claim_token: 'c1', service: 'PSA',
+          telegram_chat_id: '-1', telegram_message_id: 99,
+          header_text: 'Confirmed slots', footer_text: 'take note pls',
+          resolved_send_at: '2026-07-17T04:00:00.000Z',
+          confirmation_send_type: 'weekly_summary',
+        },
+        {
+          id: 'm2', event_id: 'e2', claim_token: 'c2', service: 'PSA',
+          telegram_chat_id: '-1', telegram_message_id: 99,
+          header_text: 'Confirmed slots', footer_text: 'take note pls',
+          resolved_send_at: '2026-07-17T04:00:00.000Z',
+          confirmation_send_type: 'weekly_summary',
+        },
+      ];
+    },
+    async getEventDate(eventId) { return eventId === 'e1' ? '2026-07-20' : '2026-07-21'; },
+    async getAllocation(eventId) {
+      return [{
+        shift_id: `s-${eventId}`, label: '0800-1700', capacity: 1,
+        status: 'confirmed', telegram_user_id: eventId, telegram_username: `staff_${eventId}`,
+      }];
+    },
+    async completeConfirmationSend(...args) { completed.push(args); return true; },
+    async failConfirmationSend() { throw new Error('unexpected failure'); },
+  };
+  const telegram = {
+    async editMessage(...args) { edited.push(args); },
+    async sendMessage() { throw new Error('weekly refresh should edit the shared message'); },
+  };
+
+  assert.deepEqual(await runScheduledConfirmations(db, telegram), ['m1', 'm2']);
+  assert.equal(edited.length, 1);
+  assert.equal(edited[0][2], 99);
+  assert.match(edited[0][3], /@staff_e1/);
+  assert.match(edited[0][3], /@staff_e2/);
+  assert.equal(completed[0][4], true);
+  assert.equal(completed[1][4], true);
+});
+
 test('specific confirmation trigger claims only the requested poll confirmation', async () => {
   let claimedPollId;
   const db = {

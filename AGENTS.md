@@ -197,6 +197,21 @@ Vercel Cron** for hosting/scheduling.
   with an HTML `tg://user?id=<immutable-id>` fallback for accounts without a
   handle. Confirmation messages place `@CD_gtrsg @CD2_gtrsg` after the saved
   footer/note as the final line.
+  A vote change after a `weekly_summary` has been sent re-arms every confirmation
+  row in the same group, weekly template, Monday-Sunday event week, and testing
+  context. Original confirmation due times are retained on refresh and retry;
+  they are not batch identifiers. `weekly_confirmation_batch` resolves every
+  posted, non-cancelled poll day in that batch, independently of claim limits or
+  differing retry timestamps. Due claims expand to the full due batch under a
+  group lock. Keep that lock on the `telegram_groups` row: locking the seed
+  confirmation row instead deadlocks concurrent workers expanding the same week,
+  and dropping the claim step's status/expiry re-check lets an overlapping
+  worker claim a week twice. The scheduler renders all those dates from current allocations,
+  including **No confirmed slots** for empty days, and edits the shared Telegram
+  message while completing only its owned claims. Custom polls stay separate.
+  Never refresh a weekly summary from only the poll that received the vote.
+  Telegram user upserts retain the last known non-null handle/name fields when a
+  later update omits them.
   Telegram Bot API does not expose ordinary group-message deletion updates. The
   Polls-page **Reset test batch** action is the synchronization boundary: it
   deletes known poll/confirmation messages, clears test data, hides the records
@@ -375,6 +390,31 @@ Vercel Cron** for hosting/scheduling.
 
 ## Deployment (Vercel + Supabase)
 
+### Deno Deploy migration (in progress)
+
+The repository is intentionally **dual-deployable** while the production move is
+validated: Vercel remains the live deployment until the Deno cutover succeeds.
+`deno.json` defines a Deno Deploy dynamic runtime using `src/denoServer.js`;
+that launcher starts the same Express app factory as Vercel and local Node, so
+all `/api/*`, Telegram webhook, cron, and static-dashboard routes remain
+unchanged. `npm run start:deno` is a local Node smoke-test convenience; use
+`deno run --allow-all src/denoServer.js --port 8000` to exercise the actual
+Deno runtime. Do not move the production domain, Telegram webhooks, or Supabase
+Cron `APP_URL` until the Deno production revision is healthy with the existing
+secrets and Supabase session-pooler URL. Keep `vercel.json` during the staged
+migration for rollback.
+
+Local Deno verification: `deno test` runs the repository's `node:test` suites.
+Pass `--cached-only --no-remote --no-lock --node-modules-dir=manual` so a
+verification run never downloads or rewrites `node_modules` or `deno.lock`.
+Anything that loads Express needs a full `--allow-env`, because Express 4's
+`debug@2.6.9` enumerates `process.env` at load (and `depd` reads
+`NO_DEPRECATION`/`TRACE_DEPRECATION`); keep the environment itself
+credential-free instead of relying on name-scoped env grants. The launcher
+binds `0.0.0.0` as Deno Deploy requires, so a loopback-only
+`--allow-net=127.0.0.1:<port>` grant refuses the bind; a loopback-only local
+smoke test needs a test-side bind rewrite.
+
 UAT: `https://gtrsg-poll-bhqx4qvy5-kishores-projects-ecc05d96.vercel.app`
 Prod: `https://gtrsg-poll-bot.vercel.app`
 Supabase ref `flbcgncbwoavqtrlpnfq`. No secrets in this file (Vercel env + local `.env`).
@@ -442,6 +482,7 @@ Supabase ref `flbcgncbwoavqtrlpnfq`. No secrets in this file (Vercel env + local
   The Home page status area lives outside the legacy workflow so Verify bot and
   rehearsal and poll actions show visible feedback in production.
   The Polls page **Details** action uses an in-page modal instead of a browser alert,
+  shows only current selections while retaining withdrawn history for auditing,
   and generated poll action buttons are explicit `type="button"` to prevent accidental reloads.
   The Polls page defaults to event date ascending (earliest first), while a
   shared **Date order** control lets both users and admins switch the visible
@@ -616,6 +657,20 @@ Supabase ref `flbcgncbwoavqtrlpnfq`. No secrets in this file (Vercel env + local
 ## Commands
 
 - Install: `npm install`  ·  Tests: `npm test`  ·  Lint/build: `npm run check`
+- Real-PostgreSQL suite (opt-in; skipped otherwise):
+  Keep integration-only repository imports inside its opt-in test callback so
+  skipping this suite does not load the Postgres adapter into unit coverage.
+  Run `npm run test:coverage` with `WEEKLY_CONFIRMATION_TEST_CONTAINER` unset,
+  matching CI; verify the PostgreSQL suite separately against its container.
+  `WEEKLY_CONFIRMATION_TEST_CONTAINER=<name> node --test test/weeklyConfirmationPostgres.test.js`.
+  Point it only at a disposable local container, e.g. `docker run --pull never
+  --network none --tmpfs /var/lib/postgresql/data -e POSTGRES_HOST_AUTH_METHOD=trust
+  postgres:17-alpine`. It applies every migration to a fresh database through
+  `docker exec` and drops it afterwards. Besides batch, re-arm and isolation
+  checks, it races independent sessions behind an advisory-lock barrier so each
+  weekly batch must be claimed whole by one statement. It proves claim
+  ownership, not exactly-once delivery across a crash after Telegram accepts a
+  message but before `complete_confirmation_send` commits.
 - Local (memory DB, legacy on): `DB_DRIVER=memory npm start`
 - Real-bot local test: `npm run dev-telegram` (long-polling; resets on restart)
 - Schema: `npm run migrate` / `npm run verify:migration`
