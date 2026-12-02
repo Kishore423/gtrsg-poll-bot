@@ -338,7 +338,8 @@ as soon as the required checks pass and other branch rules are satisfied.
 A PR that is already green can merge immediately. Dependabot targets `dev`.
 
 Every push to `dev` starts `.github/workflows/release.yml`: **E2E tests** use
-the seeded, in-memory preview with a fake Telegram client. Only after they pass
+the seeded, in-memory preview with a fake Telegram client. Both jobs that
+install Chromium use Ubuntu 24.04, which Playwright 1.58.2 supports. Only after E2E passes
 can **Promote to production** enter the GitHub `production` environment. The
 environment lists Kishore423 and natalielim2911 as required reviewers, allows
 self-review, and permits deployment only from `dev`. GitHub requires approval
