@@ -228,6 +228,26 @@ test('per-event confirmations retain their individual date and message', async (
   assert.equal(f.completed.length, 1);
 });
 
+test('an unchanged per-event edit completes the claim using the existing message ID', async () => {
+  const batch = week('unchanged_day', { service: 'WHCL', messageId: 77 });
+  const monday = claim(batch[0], { confirmation_send_type: 'per_event_day' });
+  const f = fixture([batch], [monday]);
+  const edits = [];
+  f.telegram.editMessage = async (...args) => {
+    edits.push(args);
+    throw new Error('Telegram editMessageText failed: 400 Bad Request: message is not modified');
+  };
+
+  assert.deepEqual(await runScheduledConfirmations(f.db, f.telegram), [monday.id]);
+  assert.equal(edits.length, 1);
+  const [service, chatId, messageId, html] = edits[0];
+  assert.deepEqual([service, chatId, messageId], ['WHCL', monday.telegram_chat_id, 77]);
+  assert.match(html, /Mon 30 Nov/);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.completed, [[monday.id, monday.claim_token, 77, html, true]]);
+  assert.deepEqual(f.failed, []);
+});
+
 test('seven per-event polls each receive their own confirmation in date order, including an empty day', async () => {
   const batch = week('daily', { service: 'WHCL' });
   const claims = [6, 0, 4, 2, 5, 1, 3].map((index) =>

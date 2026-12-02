@@ -440,14 +440,17 @@ The app currently ships BOTH, selected at runtime:
   while completing only its owned claims. Custom polls stay separate. Never
   refresh only the single event row that received the vote. Poll-user upserts
   also retain last-known non-null Telegram handles and names when later updates
-  omit those optional fields.
+  omit those optional fields. Daily and weekly confirmations retain their existing
+  Telegram message ID when Telegram reports an unchanged edit. Complete that
+  claim without sending a replacement.
 ### Git and CI/CD
 
 Feature branches enter `dev` through a pull request. The required checks are
 **Static checks**, **Unit tests and coverage**, **Integration tests**,
 **Dependency audit**, **Dependency review**, **Secret scan**, **CodeQL analysis**,
 and the Vercel preview check **Vercel**. `dev` requires an up-to-date PR with
-zero approving reviews and linear history. When opening a PR from `Kishore`,
+zero approving reviews and linear history. A repository ruleset targeting only
+`refs/heads/dev` allows squash as the sole PR merge method. When opening a PR from `Kishore`,
 `Natalie` or another feature branch, select **Enable auto-merge** and **Squash
 and merge**, or run `gh pr merge <number> --auto --squash`. GitHub merges
 as soon as the required checks pass and other branch rules are satisfied.
@@ -480,8 +483,14 @@ the current `main` tip, downloads the artifact by ID, and verifies its SHA-256
 and embedded commit. It builds the extracted source with Vercel, stages the
 deployment, smoke-tests the staged URL, and rechecks the `main` tip before
 promoting. A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
-tag. A failed promotion or later step checks the live alias and rolls back
-the application if it points to the staged deployment. Production database
+tag. Promotion and recovery match Vercel's alias request type, target deployment
+ID, and request timestamp against the pre-promotion baseline. Before live smoke,
+the promotion must have succeeded and the live alias must point to the staged ID.
+After a promotion error, a single read of the previous live ID cannot close
+recovery. Wait for the matching request to settle, then roll back if the staged
+ID is live. Confirm rollback against both the operation and the restored alias.
+If reconciliation is unresolved, withhold further Production approvals until the
+owner verifies the Vercel operation and the live deployment. Production database
 migrations require separate owner approval. A confirmed application rollback
 after the Git push leaves `main` ahead of production and requires a separate
 repair. `vercel.json` disables Vercel's automatic deployment from `main`;

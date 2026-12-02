@@ -410,6 +410,24 @@ async function runDueTemplateRehearsalStarts(db, telegram) {
   return completed;
 }
 
+async function sendConfirmationMessage(telegram, confirmation, existingMessageId, html) {
+  const { service, telegram_chat_id: chatId } = confirmation;
+  if (existingMessageId) {
+    try {
+      await telegram.editMessage(service, chatId, existingMessageId, html);
+      return { messageId: existingMessageId, wasEdit: true };
+    } catch (error) {
+      // A waiting-list-only vote can leave the confirmed roster unchanged.
+      if (/message is not modified/i.test(error?.message)) {
+        return { messageId: existingMessageId, wasEdit: true };
+      }
+    }
+  }
+  const text = existingMessageId ? `<b>Updated confirmation</b>\n\n${html}` : html;
+  const message = await telegram.sendMessage(service, chatId, text);
+  return { messageId: message.message_id, wasEdit: false };
+}
+
 async function sendSingleConfirmation(db, telegram, confirmation) {
   const allocations = await db.getAllocation(confirmation.event_id);
   const eventDate = db.getEventDate ? await db.getEventDate(confirmation.event_id) : null;
@@ -423,22 +441,8 @@ async function sendSingleConfirmation(db, telegram, confirmation) {
     eventDate,
     serviceLabel: SERVICE_LABELS[confirmation.service] || '',
   });
-  let messageId = confirmation.telegram_message_id;
-  let wasEdit = false;
-  if (messageId) {
-    try {
-      await telegram.editMessage(confirmation.service, confirmation.telegram_chat_id, messageId, html);
-      wasEdit = true;
-    } catch {
-      const message = await telegram.sendMessage(confirmation.service,
-        confirmation.telegram_chat_id, `<b>Updated confirmation</b>\n\n${html}`);
-      messageId = message.message_id;
-    }
-  } else {
-    const message = await telegram.sendMessage(confirmation.service,
-      confirmation.telegram_chat_id, html);
-    messageId = message.message_id;
-  }
+  const { messageId, wasEdit } = await sendConfirmationMessage(
+    telegram, confirmation, confirmation.telegram_message_id, html);
   if (!await db.completeConfirmationSend(confirmation.id, confirmation.claim_token,
     messageId, html, wasEdit)) throw new Error('Confirmation claim is no longer valid');
   return confirmation.id;
@@ -458,29 +462,8 @@ async function sendPsaBatchConfirmation(db, telegram, confirmations, batch = con
     footer: batch[0]?.footer_text || 'take note pls',
   });
   const existingMessageId = batch.find((item) => item.telegram_message_id)?.telegram_message_id;
-  let messageId = existingMessageId;
-  let wasEdit = false;
-  if (existingMessageId) {
-    try {
-      await telegram.editMessage(confirmations[0].service, confirmations[0].telegram_chat_id,
-        existingMessageId, html);
-      wasEdit = true;
-    } catch (error) {
-      // Waiting-list-only votes can leave the rendered confirmed roster intact.
-      // Telegram rejects identical edits; that is success, not a new message.
-      if (/message is not modified/i.test(error.message)) {
-        wasEdit = true;
-      } else {
-        const message = await telegram.sendMessage(confirmations[0].service,
-          confirmations[0].telegram_chat_id, `<b>Updated confirmation</b>\n\n${html}`);
-        messageId = message.message_id;
-      }
-    }
-  } else {
-    const message = await telegram.sendMessage(confirmations[0].service,
-      confirmations[0].telegram_chat_id, html);
-    messageId = message.message_id;
-  }
+  const { messageId, wasEdit } = await sendConfirmationMessage(
+    telegram, confirmations[0], existingMessageId, html);
   const completed = [];
   for (const confirmation of confirmations) {
     if (!await db.completeConfirmationSend(confirmation.id, confirmation.claim_token,
