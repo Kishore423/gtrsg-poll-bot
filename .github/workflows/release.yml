@@ -10,7 +10,7 @@ permissions:
 jobs:
   e2e:
     name: E2E tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       tested_sha: ${{ steps.record_sha.outputs.sha }}
     steps:
@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
     concurrency:
       group: production-release
