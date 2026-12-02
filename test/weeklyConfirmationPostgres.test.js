@@ -104,7 +104,13 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       create function auth.uid() returns uuid language sql as $$select null::uuid$$;
     `);
     const directory = join(__dirname, '..', 'supabase', 'migrations');
-    for (const file of readdirSync(directory).filter((name) => name.endsWith('.sql')).sort()) {
+    const migrations = readdirSync(directory).filter((name) => name.endsWith('.sql')).sort();
+    const firstConfirmationFix = '202610020001_refresh_full_weekly_confirmation_batch.sql';
+    const versionedMigration = '202612020001_version_weekly_confirmation_functions.sql';
+    assert.ok(migrations.includes(firstConfirmationFix));
+    assert.ok(migrations.includes(versionedMigration));
+    // Build an already-sent week before either confirmation fix is installed.
+    for (const file of migrations.filter((name) => name < firstConfirmationFix)) {
       query(readFileSync(join(directory, file), 'utf8'));
     }
 
@@ -147,7 +153,25 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       query(statements.join('\n'));
       return batch;
     }
+    const persistedWeek = seedBatch(newGroup(), '2026-12-14');
+    const persistedIds = persistedWeek.map((row) => row.confirmation);
+    query(`update confirmation_messages cm set telegram_message_id=701,
+      message_text='Old partial confirmation',
+      resolved_send_at=now()-interval '1 day'
+        + extract(day from e.event_date)::integer * interval '1 microsecond'
+      from events e where e.id=cm.event_id and cm.id=any(${idsSql(persistedIds)});`);
+    const persistedState = () => rows(`select id,status,resolved_send_at,telegram_message_id,message_text
+      from confirmation_messages where id=any(${idsSql(persistedIds)}) order by id`);
+    const beforeUpgrade = persistedState();
+    assert.equal(new Set(beforeUpgrade.map((row) => row.resolved_send_at)).size, 7);
+    for (const file of migrations.filter((name) => name >= firstConfirmationFix)) {
+      query(readFileSync(join(directory, file), 'utf8'));
+    }
+    assert.deepEqual(persistedState(), beforeUpgrade,
+      'applying all confirmation migrations must preserve existing sent rows');
+
     const owner = newGroup();
+    const ownerChatId = query(`select telegram_chat_id from telegram_groups where id='${owner.group}'`);
     const batch = seedBatch(owner);
     seedBatch(owner, '2026-12-07');
     seedBatch(owner, '2026-11-30', ['template-testing:another-test']);
@@ -163,7 +187,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     const custom = seedBatch(owner, '2026-11-30', [], true);
     const confirmationIds = batch.map((row) => row.confirmation);
     const expectedIds = [...confirmationIds].sort();
-    const batchIds = () => rows(`select id from weekly_confirmation_batch('${batch[0].confirmation}')`)
+    const batchIds = () => rows(`select id from weekly_confirmation_batch_v2('${batch[0].confirmation}')`)
       .map((row) => row.id).sort();
     let repositorySql;
     const repository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
@@ -174,7 +198,8 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     // Runs the real repository read path against the disposable database.
     const executingRepository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
       const text = parts.reduce((sqlText, part, index) => sqlText + (index ?
-        `'${String(values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
+        `'${String(values[index - 1] instanceof Date
+          ? values[index - 1].toISOString() : values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
       if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
       assert.match(text, /^\s*(select|with)\b/i, 'poll details must only read');
       return Promise.resolve(rows(text));
@@ -182,21 +207,21 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
 
     await t.test('batch context excludes other tenants, weeks, tests, and custom polls', () => {
       assert.deepEqual(batchIds(), expectedIds);
-      assert.deepEqual(rows(`select id from weekly_confirmation_batch('${custom[0].confirmation}')`)
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch_v2('${custom[0].confirmation}')`)
         .map((row) => row.id), [custom[0].confirmation]);
     });
 
     await t.test('batch context excludes another weekly template in the same group and week', () => {
       assert.deepEqual(batchIds(), expectedIds);
-      assert.deepEqual(rows(`select id from weekly_confirmation_batch('${otherTemplate[0].confirmation}')`)
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch_v2('${otherTemplate[0].confirmation}')`)
         .map((row) => row.id).sort(), otherTemplate.map((row) => row.confirmation).sort());
     });
 
     await t.test('limit of one seed still claims all seven due days', () => {
       query(`update confirmation_messages set status='scheduled' where id=any(${idsSql(confirmationIds)});`);
-      const claimed = rows('select id from claim_due_confirmations(1)');
+      const claimed = rows('select id from claim_due_confirmations_v2(1)');
       assert.deepEqual(claimed.map((row) => row.id).sort(), expectedIds);
-      assert.equal(query('select count(*) from claim_due_confirmations(1)'), '0');
+      assert.equal(query('select count(*) from claim_due_confirmations_v2(1)'), '0');
     });
 
     await t.test('a concurrent worker skips a locked group instead of claiming separate days', async () => {
@@ -221,12 +246,12 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       locker.stdin.write(`begin; select id from telegram_groups where id='${owner.group}' for update;\n\\echo LOCK_ACQUIRED\n`);
       try {
         await locked;
-        assert.equal(query("set statement_timeout='2s'; select count(*) from claim_due_confirmations(1)"), '0');
+        assert.equal(query("set statement_timeout='2s'; select count(*) from claim_due_confirmations_v2(1)"), '0');
       } finally {
         locker.stdin.end('rollback;\n\\q\n');
         await closed;
       }
-      assert.deepEqual(rows('select id from claim_due_confirmations(1)').map((row) => row.id).sort(), expectedIds);
+      assert.deepEqual(rows('select id from claim_due_confirmations_v2(1)').map((row) => row.id).sort(), expectedIds);
     });
 
     await t.test('manual repository claims and reads the entire week, with no single-row fallback', async () => {
@@ -240,7 +265,8 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       await repository.getWeeklyConfirmationBatch(batch[0].confirmation);
       const context = rows(repositorySql);
       assert.deepEqual(context.map((row) => row.id).sort(), expectedIds);
-      assert.ok(context.every((row) => row.service === 'PSA' && String(row.telegram_chat_id) === '-1001'));
+      assert.ok(context.every((row) => row.service === 'PSA'
+        && String(row.telegram_chat_id) === ownerChatId));
     });
 
     await t.test('late votes on different days rearm every date without changing original times', () => {
@@ -249,7 +275,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       const before = rows(`select id,resolved_send_at from confirmation_messages
         where id=any(${idsSql(confirmationIds)}) order by id`);
       for (let day = 0; day < 2; day += 1) {
-        assert.equal(query(`select apply_poll_response(${day + 1},'poll-${batch[day].poll}',
+        assert.equal(query(`select apply_poll_response_v2(${day + 1},'poll-${batch[day].poll}',
           42,'fixture_user','Fixture',null,'Fixture',array[0],'{}','PSA')`), 't');
         assert.equal(query(`select count(*) from confirmation_messages
           where id=any(${idsSql(confirmationIds)}) and status='scheduled'`), '7');
@@ -263,9 +289,9 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       const others = () => rows(`select id,status,resolved_send_at from confirmation_messages
         where not (id=any(${idsSql(confirmationIds)})) order by id`);
       const before = others();
-      assert.equal(before.length, 42, 'fixture should hold six non-target weekly batches');
+      assert.equal(before.length, 49, 'fixture should hold seven non-target weekly batches');
       assert.ok(before.every((row) => row.status === 'sent'));
-      assert.equal(query(`select apply_poll_response(3,'poll-${batch[3].poll}',
+      assert.equal(query(`select apply_poll_response_v2(3,'poll-${batch[3].poll}',
         43,'other_user','Other',null,'Other',array[0],'{}','PSA')`), 't');
       assert.equal(query(`select count(*) from confirmation_messages
         where id=any(${idsSql(confirmationIds)}) and status='scheduled'`), '7');
@@ -281,7 +307,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
           and confirmation_messages.id=any(${idsSql(confirmationIds)});
         update confirmation_messages set status='failed' where id='${batch[6].confirmation}';`);
       assert.deepEqual(batchIds(), expectedIds);
-      assert.deepEqual(rows('select id from claim_due_confirmations(1)').map((row) => row.id),
+      assert.deepEqual(rows('select id from claim_due_confirmations_v2(1)').map((row) => row.id),
         [batch[6].confirmation]);
       assert.deepEqual(batchIds(), expectedIds);
     });
@@ -298,7 +324,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
         from telegram_users where telegram_user_id=777`)[0];
       const quoted = (value) => (value === null ? 'null' : `'${value}'`);
       const vote = (updateId, username, lastName, displayName) => assert.equal(query(
-        `select apply_poll_response(${updateId},'poll-${batch[4].poll}',777,${quoted(username)},
+        `select apply_poll_response_v2(${updateId},'poll-${batch[4].poll}',777,${quoted(username)},
           'Keep',${quoted(lastName)},'${displayName}',array[0],'{}','PSA')`), 't');
       vote(2001, 'keep_me', 'Member', 'Keep Member');
       // Telegram omits username and last_name when a user has none set.
@@ -316,7 +342,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       for (const [updateId, userId, options] of [
         [3001, 501, 'array[0]'], [3002, 501, `'{}'::integer[]`], [3003, 502, 'array[0]'],
       ]) {
-        assert.equal(query(`select apply_poll_response(${updateId},'poll-${batch[5].poll}',${userId},
+        assert.equal(query(`select apply_poll_response_v2(${updateId},'poll-${batch[5].poll}',${userId},
           'member_${userId}','Member',null,'Member ${userId}',${options},'{}','PSA')`), 't');
       }
       const details = await executingRepository.getScheduledPollDetails(batch[5].poll);
@@ -367,7 +393,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       try {
         const results = Array.from({ length: workers }, (_, worker) => queryAsync(barrier.gate +
           Array.from({ length: attempts }, (__, call) =>
-            `select '${call + 1}|' || id from claim_due_confirmations(1);`).join('\n'), 60000)
+            `select '${call + 1}|' || id from claim_due_confirmations_v2(1);`).join('\n'), 60000)
           .then((output) => output.split('\n').filter((line) => /^\d+\|/.test(line)).map((line) => {
             const [call, id] = line.split('|');
             return { worker, call: Number(call), id };
@@ -382,7 +408,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     function drain() {
       const drained = [];
       for (let call = 1; call <= 20; call += 1) {
-        const ids = rows('select id from claim_due_confirmations(1)').map((row) => row.id);
+        const ids = rows('select id from claim_due_confirmations_v2(1)').map((row) => row.id);
         if (!ids.length) break;
         drained.push(...ids.map((id) => ({ worker: 'drain', call, id })));
       }
@@ -470,7 +496,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       const repository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
         const text = parts.reduce((sqlText, part, index) => sqlText + (index ? literal(values[index - 1]) : '') + part, '');
         if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
-        const prefix = /claim_due_confirmations/.test(text) ? gate : '';
+        const prefix = /claim_due_confirmations_v2/.test(text) ? gate : '';
         // json_agg separates elements with newlines; the gate only adds blank
         // lines, which queryAsync trims, so parse the whole output.
         return queryAsync(`${prefix}select coalesce(json_agg(r), '[]'::json) from (${text}) r;`, 60000)
@@ -525,6 +551,142 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
         assert.ok(state.every((row) => row.status === 'sent' && Number(row.telegram_message_id) === 8000 + round),
           `round ${round}: every day completed against the single delivered message`);
       }
+    });
+
+    await t.test('populated upgrade survives old-app startup, app rollback, SQL downgrade, and re-upgrade', async () => {
+      const signatures = [
+        'public.weekly_confirmation_batch_v2(uuid)',
+        'public.apply_poll_response_v2(bigint,text,bigint,text,text,text,text,integer[],jsonb,text)',
+        'public.claim_due_confirmations_v2(integer)',
+      ];
+      const legacySignatures = signatures.map((signature) => signature.replace('_v2(', '('));
+      const exists = (signature) => query(`select to_regprocedure('${signature}') is not null`) === 't';
+      const definitions = () => signatures.map((signature) =>
+        query(`select md5(pg_get_functiondef('${signature}'::regprocedure))`));
+      const persistedBatchIds = () => rows(`select id from weekly_confirmation_batch_v2(
+        '${persistedWeek[6].confirmation}')`).map((row) => row.id).sort();
+      const expected = [...persistedIds].sort();
+      assert.deepEqual(persistedBatchIds(), expected);
+      assert.ok([...signatures, ...legacySignatures].every(exists),
+        'new and old SQL entry points must coexist after the additive migration');
+      for (const signature of signatures) {
+        for (const role of ['anon', 'authenticated']) {
+          assert.equal(query(`select has_function_privilege('${role}','${signature}','EXECUTE')`), 'f',
+            `${role} must not execute ${signature}`);
+        }
+      }
+      const versionedDefinitions = definitions();
+
+      // These historical declarations match the two function bodies that live
+      // main (ec8c835) installed at every cold start, apart from formatting.
+      // Reapply only the functions: replaying whole migrations would alter
+      // unrelated schema and would not model the old app's startup behavior.
+      function historicalDeclaration(file, name) {
+        const source = readFileSync(join(directory, file), 'utf8');
+        const start = source.indexOf(`create or replace function public.${name}(`);
+        const end = source.indexOf('end $$;', start);
+        assert.ok(start >= 0 && end > start, `${file} must retain ${name}`);
+        return source.slice(start, end + 'end $$;'.length);
+      }
+      const oldApply = historicalDeclaration('202607240001_multi_tenant.sql', 'apply_poll_response');
+      const oldClaimSql = historicalDeclaration('20260928124500_prioritize_scheduled_poll_claims.sql',
+        'claim_due_confirmations');
+      assert.match(oldApply, /where scheduled_poll_id=v_poll\.id and status in \('sent','updated'\)/);
+      assert.match(oldClaimSql, /for update of cm skip locked/);
+      query(oldApply);
+      query(oldClaimSql);
+      assert.deepEqual(definitions(), versionedDefinitions,
+        'a cold start of the old app must not overwrite any v2 function');
+      assert.deepEqual(persistedState(), beforeUpgrade,
+        'old-app startup must not rewrite an existing sent confirmation');
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch(
+        '${persistedWeek[6].confirmation}')`).map((row) => row.id).sort(), expected);
+
+      // An old worker can still use its original RPCs. Its Sunday-only vote
+      // refresh leaves a real, partially updated week for the next release.
+      query(`update confirmation_messages set status='sent',claim_token=null,claimed_at=null
+        where not (id=any(${idsSql(persistedIds)}));`);
+      const sunday = persistedWeek[6];
+      assert.equal(query(`select apply_poll_response(9101,'poll-${sunday.poll}',
+        9101,'legacy_staff','Legacy',null,'Legacy staff',array[0],'{}','PSA')`), 't');
+      let state = persistedState();
+      assert.deepEqual(state.filter((row) => row.status === 'scheduled').map((row) => row.id),
+        [sunday.confirmation]);
+      assert.notEqual(state.find((row) => row.id === sunday.confirmation).resolved_send_at,
+        beforeUpgrade.find((row) => row.id === sunday.confirmation).resolved_send_at);
+      const oldClaim = rows('select id,claim_token from claim_due_confirmations(1)');
+      assert.deepEqual(oldClaim.map((row) => row.id), [sunday.confirmation]);
+      assert.equal(query(`select complete_confirmation_send('${sunday.confirmation}',
+        '${oldClaim[0].claim_token}',701,'Old Sunday-only edit',true)`), 't');
+      state = persistedState();
+      assert.equal(state.find((row) => row.id === sunday.confirmation).status, 'updated');
+      assert.ok(state.filter((row) => row.status === 'sent').length === 6);
+
+      // Re-upgrade the application: its v2 vote must rearm all seven persisted
+      // days without changing either the old due times or the shared message.
+      const beforeNewVote = persistedState();
+      assert.equal(query(`select apply_poll_response_v2(9102,'poll-${persistedWeek[0].poll}',
+        9102,'new_staff','New',null,'New staff',array[0],'{}','PSA')`), 't');
+      state = persistedState();
+      assert.ok(state.every((row) => row.status === 'scheduled'));
+      assert.deepEqual(state.map((row) => row.resolved_send_at),
+        beforeNewVote.map((row) => row.resolved_send_at));
+      assert.ok(state.every((row) => Number(row.telegram_message_id) === 701));
+
+      // Exercise the same repository adapter used by the other SQL read-path
+      // checks, against the persisted rows from before the migration.
+      const repository = executingRepository;
+      const workerDb = {
+        claimDueConfirmations: repository.claimDueConfirmations,
+        getWeeklyConfirmationBatch: repository.getWeeklyConfirmationBatch,
+        getAllocation: repository.getAllocation,
+        completeConfirmationSend: repository.completeConfirmationSend,
+        failConfirmationSend: repository.failConfirmationSend,
+      };
+      const edited = [];
+      const telegram = {
+        async editMessage(service, chatId, messageId, html) {
+          edited.push({ service, chatId, messageId, html });
+        },
+        async sendMessage() { throw new Error('existing shared message must be edited'); },
+      };
+      assert.deepEqual((await runScheduledConfirmations(workerDb, telegram, 1)).sort(), expected);
+      assert.equal(edited.length, 1);
+      assert.equal(edited[0].messageId, 701);
+      assert.equal(edited[0].service, 'PSA');
+      let lastPosition = -1;
+      for (const heading of ['Mon 14 Dec', 'Tue 15 Dec', 'Wed 16 Dec', 'Thu 17 Dec',
+        'Fri 18 Dec', 'Sat 19 Dec', 'Sun 20 Dec']) {
+        const position = edited[0].html.indexOf(`<b>${heading}</b>`);
+        assert.ok(position > lastPosition, `${heading} must occur in date order`);
+        lastPosition = position;
+      }
+      const completed = persistedState();
+      assert.ok(completed.every((row) => row.status === 'updated'
+        && Number(row.telegram_message_id) === 701
+        && row.message_text === edited[0].html));
+      assert.deepEqual(definitions(), versionedDefinitions);
+
+      // Optional database rollback is different from app rollback: only this
+      // targeted script removes v2. The old RPCs and all rows must survive.
+      query(readFileSync(join(__dirname, '..', 'supabase', 'rollback',
+        '202612020001_version_weekly_confirmation_functions.down.sql'), 'utf8'));
+      assert.ok(signatures.every((signature) => !exists(signature)));
+      assert.ok(legacySignatures.every(exists));
+      assert.deepEqual(persistedState(), completed);
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch(
+        '${sunday.confirmation}')`).map((row) => row.id).sort(), expected);
+      await assert.rejects(() => repository.claimDueConfirmations(1), /claim_due_confirmations_v2/,
+        'the new app must fail closed when its v2 RPC has been removed');
+
+      const forward = readFileSync(join(directory, versionedMigration), 'utf8');
+      query(forward);
+      query(forward);
+      assert.ok(signatures.every(exists));
+      assert.deepEqual(definitions(), versionedDefinitions);
+      assert.deepEqual(persistedState(), completed,
+        'reapplying the additive migration must not rewrite a delivered week');
+      assert.deepEqual(persistedBatchIds(), expected);
     });
   } finally {
     for (const session of sessions) session.kill();

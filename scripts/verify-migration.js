@@ -25,7 +25,7 @@ async function verify() {
       const [complete] = await tx`select complete_poll_send(${claim.id},${claim.claim_token},'VERIFY-POLL',99) as ok`;
       assert.equal(complete.ok, true);
 
-      const response = (updateId, userId, options) => tx`select apply_poll_response(
+      const response = (updateId, userId, options) => tx`select public.apply_poll_response_v2(
         ${updateId},'VERIFY-POLL',${userId},null,'User',null,${`User ${userId}`},${options},
         ${tx.json({ update_id: updateId })},'PRIMARY') as accepted`;
       assert.equal((await response(900001, 101, [0]))[0].accepted, true);
