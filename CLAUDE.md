@@ -455,43 +455,36 @@ and merge**, or run `gh pr merge <number> --auto --squash`. GitHub merges
 as soon as the required checks pass and other branch rules are satisfied.
 A PR that is already green can merge immediately. Dependabot targets `dev`.
 
-Every push to `dev` starts `.github/workflows/release.yml`: **E2E tests** use
-the seeded, in-memory preview with a fake Telegram client. Both jobs that
-install Chromium use Ubuntu 24.04, which Playwright 1.58.2 supports. Only after E2E passes
-can **Promote to production** enter the GitHub `production` environment. The
-environment lists Kishore423 and natalielim2911 as required reviewers, allows
-self-review, and permits deployment only from `dev`. GitHub requires approval
-from either listed reviewer, not both. Pending production jobs share a
-non-cancelling concurrency group: a running job continues while a newer pending
-job replaces an older pending job. A guard after approval refuses stale `dev`
-SHAs, because the first job waiting for approval may still hold the running
-concurrency slot. Merge feature PRs into `dev` by squash or rebase: the guard
-rejects merge commits before fast-forwarding `main` to preserve linear history.
+Every push to `dev` runs the **Dev release candidate** workflow. It runs
+Playwright E2E against the seeded memory database with fake Telegram, packages
+the tested commit as a ZIP, smoke-tests the extracted application on loopback,
+and uploads the ZIP. With `ACTIONS_OPEN_RELEASE_PR=true` and GitHub Actions
+PR creation enabled, the workflow opens or reuses the repository's `dev` to
+`main` PR. A draft release PR keeps the release on hold.
 
-For a release, open a PR from this repository's `dev` to `main` using the
-compare link in the E2E job summary. To have GitHub Actions open or reuse
-the PR after E2E passes, enable **Allow GitHub Actions to create and approve
-pull requests** and set the repository variable `ACTIONS_OPEN_RELEASE_PR=true`.
-Only the job that opens the PR gets write access to pull requests. That job
-never submits a review. Either listed human can approve a PR opened by Actions,
-including someone whose feature commits are in the release.
-Submit an **Approve** review before approving the production job.
-The PR needs a current approval from Kishore423 or natalielim2911 for the
-commit that passed E2E. GitHub lets authors comment on their own PRs and
-requires another account to submit the formal approval. A new `dev` commit
-needs a fresh approval. The job checks the PR before the build, again before
-Vercel promotion, and immediately before the deploy key advances `main`.
-If the environment was approved too early, approve the PR first, then rerun
-the failed job and review its deployment request.
+An approval from Kishore423 or natalielim2911 must cover the exact tested
+commit. An Actions-authored PR lets either maintainer review their own
+contributed code. After approving the PR, either maintainer can authorize its
+`main-promotion` job. Configure that environment for the `dev` branch only,
+with these reviewers, self-review allowed, and administrator bypass disabled.
+Its only environment secret is a repository write deploy key named
+`RELEASE_DEPLOY_KEY`. Enable the repository variable `MAIN_PROMOTION_ENABLED`
+after verifying those protections and the key. Before pushing, the job checks
+the PR approval, latest `dev` SHA, and linear fast-forward from `main`.
+The deploy-key push starts the separate workflow on `main`.
 
-After approval, the job verifies `dev` can fast-forward `main`, pulls the Vercel
-production environment, builds, stages a production deployment without assigning
-the live domain, and runs read-only smoke tests. It then promotes that build,
-fast-forwards `main` using the release deploy key, creates an annotated
-`release-YYYY-MM-DD-N` tag, and smoke-tests the live domain. Failure after
-promotion rolls the application back to the deployment that was live immediately
-before it; on the Hobby plan that is the only rollback target. Database
-migrations are not rolled back and must stay backward-compatible. A rollback
+A push to `main` starts **Main production release**. It packages the exact
+`main` SHA, starts the app from that ZIP for a local smoke test, and uploads
+the tested archive. The Production environment must allow only the `main`
+branch. It requires either listed maintainer's approval, allows self-review,
+and disables administrator bypass. After approval, the deployment job checks
+the current `main` tip, downloads the artifact by ID, and verifies its SHA-256
+and embedded commit. It builds the extracted source with Vercel, stages the
+deployment, smoke-tests the staged URL, and rechecks the `main` tip before
+promoting. A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
+tag. A failed promotion or later step checks the live alias and rolls back
+the application if it points to the staged deployment. Production database
+migrations require separate owner approval. A confirmed application rollback
 after the Git push leaves `main` ahead of production and requires a separate
 repair. `vercel.json` disables Vercel's automatic deployment from `main`;
 feature and `dev` previews remain enabled.
@@ -510,6 +503,7 @@ in. The repository owner must add `VERCEL_TOKEN` to the `production`
 environment, create a Vercel Protection Bypass for Automation secret and add
 `VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, and watch the
 first production run after the release PR and environment have been approved.
+  The production deploy key is used only for protected release tags.
  
 ## Deployment (Vercel + Supabase) — current runbook
 
