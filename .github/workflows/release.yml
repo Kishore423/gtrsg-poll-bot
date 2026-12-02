@@ -1,0 +1,368 @@
+name: Release
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: E2E tests
+    runs-on: ubuntu-24.04
+    outputs:
+      tested_sha: ${{ steps.record_sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - name: Record tested commit
+        id: record_sha
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "E2E passed for \`$GITHUB_SHA\`. [Review dev → main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...dev) before approving the production deployment." >> "$GITHUB_STEP_SUMMARY"
+
+  open_release_pr:
+    name: Open release PR
+    needs: e2e
+    if: ${{ vars.ACTIONS_OPEN_RELEASE_PR == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
+    steps:
+      - name: Open or reuse the dev to main PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/pulls"
+          find_pr() {
+            gh api --method GET "$endpoint" -f state=open -f base=main \
+              -f "head=$GITHUB_REPOSITORY_OWNER:dev" --jq '.[0].html_url // empty'
+          }
+          url="$(find_pr)"
+          if [ -z "$url" ]; then
+            if ! url="$(gh api --method POST "$endpoint" -f head=dev -f base=main \
+                -f title='Release dev to production' \
+                -f body='Review the current dev commit for production. After PR approval, approve its Production deployment in Actions. The release workflow will fast-forward main.' \
+                --jq '.html_url')"; then
+              # Another passing run may have opened the same PR concurrently.
+              url="$(find_pr)"
+              test -n "$url"
+            fi
+          fi
+          echo "[Review the release PR]($url)" >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Promote to production
+    needs: [e2e, open_release_pr]
+    if: ${{ !cancelled() && needs.e2e.result == 'success' && (needs.open_release_pr.result == 'success' || needs.open_release_pr.result == 'skipped') }}
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: production-release
+      cancel-in-progress: false
+    env:
+      LIVE_URL: https://gtrsg-poll-bot.vercel.app
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+
+      - name: Find the open dev to main release PR
+        id: release_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:dev" \
+            --jq 'if length == 1 then .[0].number else error("Expected one open dev to main release PR") end')"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release PR approval for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
+        run: node scripts/ci/verify-release-review.js
+
+      - name: Guard tested SHA, newest dev, and linear fast-forward
+        env:
+          TESTED_SHA: ${{ needs.e2e.outputs.tested_sha }}
+        run: |
+          set -euo pipefail
+          test "$TESTED_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev
+          test "$(git rev-parse refs/remotes/origin/dev)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor refs/remotes/origin/main "$GITHUB_SHA"
+          if [ -n "$(git rev-list --min-parents=2 refs/remotes/origin/main.."$GITHUB_SHA")" ]; then
+            echo 'Release range contains a merge commit; main requires linear history.' >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+
+      - name: Build production output with Vercel CLI 59.25.4
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$VERCEL_TOKEN"
+          test -n "$VERCEL_ORG_ID"
+          test -n "$VERCEL_PROJECT_ID"
+          npx --yes vercel@59.25.4 pull --yes --environment=production
+          npx --yes vercel@59.25.4 build --prod
+
+      - name: Stage production deployment without assigning domain
+        id: stage
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          staged_url="$(npx --yes vercel@59.25.4 deploy --prebuilt --prod --skip-domain)"
+          if [[ ! "$staged_url" =~ ^https://[^[:space:]]+$ ]]; then
+            echo 'Vercel did not return a deployment URL.' >&2
+            exit 1
+          fi
+          printf 'url=%s\n' "$staged_url" >> "$GITHUB_OUTPUT"
+
+      - name: Record current live deployment for rollback
+        id: previous
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          STAGED_URL: ${{ steps.stage.outputs.url }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
+          const { VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID, STAGED_URL } = process.env;
+          const url = new URL('https://api.vercel.com/v4/aliases/gtrsg-poll-bot.vercel.app');
+          url.searchParams.set('projectId', VERCEL_PROJECT_ID);
+          if (VERCEL_ORG_ID.startsWith('team_')) url.searchParams.set('teamId', VERCEL_ORG_ID);
+          const response = await fetch(url, { headers: { Authorization: `Bearer ${VERCEL_TOKEN}` } });
+          if (!response.ok) throw new Error(`Live alias lookup failed: HTTP ${response.status}`);
+          const alias = await response.json();
+          const id = alias.deploymentId ?? alias.deployment?.id;
+          const deploymentUrl = alias.deployment?.url;
+          if (alias.alias !== 'gtrsg-poll-bot.vercel.app' || alias.projectId !== VERCEL_PROJECT_ID ||
+              !/^dpl_[A-Za-z0-9]+$/.test(id) || !/^[A-Za-z0-9.-]+$/.test(deploymentUrl)) {
+            throw new Error('Live alias response has no immutable deployment ID and URL');
+          }
+          if (deploymentUrl === new URL(STAGED_URL).hostname) {
+            throw new Error('Live alias unexpectedly points to the staged deployment');
+          }
+          process.stdout.write(`id=${id}\nurl=https://${deploymentUrl}\n`);
+          NODE
+
+      - name: Smoke test staged deployment
+        id: staged_smoke
+        env:
+          E2E_BASE_URL: ${{ steps.stage.outputs.url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: npm run test:smoke
+
+      - name: Recheck dev and PR approval before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
+          test "$(git rev-parse refs/remotes/origin/dev)" = "$GITHUB_SHA"
+          node scripts/ci/verify-release-review.js
+
+      - name: Promote staged deployment
+        id: promote
+        continue-on-error: true
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          STAGED_URL: ${{ steps.stage.outputs.url }}
+        run: npx --yes vercel@59.25.4 promote "$STAGED_URL" --yes --timeout=10m
+
+      - name: Fast-forward main to tested SHA
+        id: push_main
+        if: ${{ steps.promote.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor refs/remotes/origin/main "$GITHUB_SHA"
+          node scripts/ci/verify-release-review.js
+          git push origin "$GITHUB_SHA:refs/heads/main"
+
+      - name: Create and push annotated release tag
+        id: tag
+        if: ${{ steps.push_main.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          STAGED_URL: ${{ steps.stage.outputs.url }}
+        run: |
+          set -euo pipefail
+          git config user.name release-pipeline
+          git config user.email github-actions[bot]@users.noreply.github.com
+          git fetch --tags origin
+          release_date="$(TZ=Asia/Singapore date +%F)"
+          largest=0
+          while IFS= read -r existing; do
+            suffix="${existing##*-}"
+            if [[ "$suffix" =~ ^[0-9]+$ ]] && (( 10#$suffix > largest )); then
+              largest=$((10#$suffix))
+            fi
+          done < <(git tag --list "release-${release_date}-*")
+          release_tag="release-${release_date}-$((largest + 1))"
+          git tag --annotate "$release_tag" \
+            --message "Release $GITHUB_SHA" \
+            --message "Deployment: $STAGED_URL" "$GITHUB_SHA"
+          git push origin "refs/tags/$release_tag"
+          printf 'tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test live domain
+        id: live_smoke
+        if: ${{ steps.tag.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          E2E_BASE_URL: https://gtrsg-poll-bot.vercel.app
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: npm run test:smoke
+
+      - name: Roll back and confirm previous deployment serves live domain
+        id: rollback
+        if: ${{ always() && (steps.promote.outcome == 'failure' || (steps.promote.outcome == 'success' && (steps.push_main.outcome != 'success' || steps.tag.outcome != 'success' || steps.live_smoke.outcome != 'success'))) }}
+        continue-on-error: true
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          PREVIOUS_ID: ${{ steps.previous.outputs.id }}
+          STAGED_URL: ${{ steps.stage.outputs.url }}
+        run: |
+          set -euo pipefail
+          test -n "$PREVIOUS_ID"
+          current_state="$(node --input-type=module <<'NODE'
+          const { VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID, PREVIOUS_ID, STAGED_URL } = process.env;
+          const url = new URL('https://api.vercel.com/v4/aliases/gtrsg-poll-bot.vercel.app');
+          url.searchParams.set('projectId', VERCEL_PROJECT_ID);
+          if (VERCEL_ORG_ID.startsWith('team_')) url.searchParams.set('teamId', VERCEL_ORG_ID);
+          const response = await fetch(url, { headers: { Authorization: `Bearer ${VERCEL_TOKEN}` } });
+          if (!response.ok) throw new Error(`Live alias lookup failed: HTTP ${response.status}`);
+          const alias = await response.json();
+          if (alias.alias !== 'gtrsg-poll-bot.vercel.app' || alias.projectId !== VERCEL_PROJECT_ID) {
+            throw new Error('Live alias does not match the expected project');
+          }
+          const id = alias.deploymentId ?? alias.deployment?.id;
+          if (id === PREVIOUS_ID) process.stdout.write('previous');
+          else if (alias.deployment?.url === new URL(STAGED_URL).hostname) process.stdout.write('staged');
+          else throw new Error('Live alias points to an unexpected deployment');
+          NODE
+          )"
+          if [ "$current_state" = previous ]; then
+            printf 'happened=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$current_state" = staged
+          printf 'happened=true\n' >> "$GITHUB_OUTPUT"
+          npx --yes vercel@59.25.4 rollback "$PREVIOUS_ID" --yes
+
+          node --input-type=module <<'NODE'
+          const {
+            VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID, PREVIOUS_ID,
+            VERCEL_AUTOMATION_BYPASS_SECRET, LIVE_URL,
+          } = process.env;
+          const aliasUrl = new URL('https://api.vercel.com/v4/aliases/gtrsg-poll-bot.vercel.app');
+          aliasUrl.searchParams.set('projectId', VERCEL_PROJECT_ID);
+          if (VERCEL_ORG_ID.startsWith('team_')) aliasUrl.searchParams.set('teamId', VERCEL_ORG_ID);
+          let restored = false;
+          for (let attempt = 0; attempt < 12; attempt += 1) {
+            const response = await fetch(aliasUrl, { headers: { Authorization: `Bearer ${VERCEL_TOKEN}` } });
+            if (response.ok) {
+              const alias = await response.json();
+              if (alias.alias === 'gtrsg-poll-bot.vercel.app' &&
+                  alias.projectId === VERCEL_PROJECT_ID &&
+                  (alias.deploymentId ?? alias.deployment?.id) === PREVIOUS_ID) {
+                restored = true;
+                break;
+              }
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+          }
+          if (!restored) throw new Error('Live alias did not return to the previous deployment');
+          const headers = VERCEL_AUTOMATION_BYPASS_SECRET
+            ? { 'x-vercel-protection-bypass': VERCEL_AUTOMATION_BYPASS_SECRET }
+            : {};
+          const live = await fetch(LIVE_URL, { method: 'GET', headers });
+          if (!live.ok) throw new Error(`Live domain GET failed: HTTP ${live.status}`);
+          NODE
+
+      - name: Write release summary and preserve post-promotion failure
+        if: ${{ always() }}
+        env:
+          STAGED_URL: ${{ steps.stage.outputs.url }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          STAGED_SMOKE_OUTCOME: ${{ steps.staged_smoke.outcome }}
+          LIVE_SMOKE_OUTCOME: ${{ steps.live_smoke.outcome }}
+          PROMOTE_OUTCOME: ${{ steps.promote.outcome }}
+          PUSH_MAIN_OUTCOME: ${{ steps.push_main.outcome }}
+          TAG_OUTCOME: ${{ steps.tag.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          ROLLBACK_HAPPENED: ${{ steps.rollback.outputs.happened }}
+        run: |
+          set -euo pipefail
+          case "$ROLLBACK_OUTCOME" in
+            success)
+              if [ "$ROLLBACK_HAPPENED" = true ]; then
+                rollback_status='completed and confirmed'
+              else
+                rollback_status='not performed; live alias was previous at verification'
+              fi ;;
+            failure) rollback_status='attempted or checked; confirmation failed' ;;
+            *) rollback_status='not needed' ;;
+          esac
+          {
+            echo '## Production release'
+            echo "| Field | Result |"
+            echo "| --- | --- |"
+            echo "| SHA | \`$GITHUB_SHA\` |"
+            echo "| Tag | ${RELEASE_TAG:-not pushed} |"
+            echo "| Staged URL | ${STAGED_URL:-not created} |"
+            echo "| Live URL | $LIVE_URL |"
+            echo "| Staged smoke | ${STAGED_SMOKE_OUTCOME:-not run} |"
+            echo "| Live smoke | ${LIVE_SMOKE_OUTCOME:-not run} |"
+            echo "| Rollback | $rollback_status |"
+            if [ "$PROMOTE_OUTCOME" = failure ] && [ "$ROLLBACK_HAPPENED" = false ]; then
+              echo '| Promotion state | CLI failed; Vercel may finish asynchronously, so inspect the live alias |'
+            fi
+            if [ "$ROLLBACK_OUTCOME" = success ] && [ "$ROLLBACK_HAPPENED" = true ] && [ "$PUSH_MAIN_OUTCOME" = success ]; then
+              echo '| Main versus production | main is ahead of production after rollback |'
+            elif [ "$ROLLBACK_OUTCOME" = failure ] && [ "$PUSH_MAIN_OUTCOME" = success ]; then
+              echo '| Main versus production | main may be ahead of production; inspect rollback |'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PROMOTE_OUTCOME" = failure ] || \
+             { [ "$PROMOTE_OUTCOME" = success ] && \
+               { [ "$PUSH_MAIN_OUTCOME" != success ] || [ "$TAG_OUTCOME" != success ] || [ "$LIVE_SMOKE_OUTCOME" != success ]; }; }; then
+            exit 1
+          fi

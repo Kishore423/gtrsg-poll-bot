@@ -69,6 +69,40 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
         end if;
       end $$`;
     await sql`
+      -- Batch identity must survive retries and vote-driven refreshes. In
+      -- particular, resolved_send_at is a due time, not a weekly batch ID.
+      create or replace function public.weekly_confirmation_batch(p_id uuid)
+      returns setof public.confirmation_messages
+      language sql stable security definer set search_path=public as $$
+        with target as (
+          select cm.scheduled_poll_id, cm.telegram_group_id, sp.weekly_schedule_id,
+            sp.is_custom, date_trunc('week',e.event_date::timestamp) as event_week,
+            array(select tag from unnest(e.operational_tags) tag
+              where tag like 'template-testing:%' or tag like 'rehearsal:%'
+              order by tag) as test_tags
+          from confirmation_messages cm
+          join scheduled_polls sp on sp.id=cm.scheduled_poll_id
+          join events e on e.id=sp.event_id
+          where cm.id=p_id and cm.confirmation_send_type='weekly_summary'
+        )
+        select cm.* from target t
+        join scheduled_polls sp on sp.telegram_group_id=t.telegram_group_id
+          and (sp.id=t.scheduled_poll_id or
+            (t.weekly_schedule_id is not null and not t.is_custom and not sp.is_custom
+              and sp.weekly_schedule_id=t.weekly_schedule_id))
+        join events e on e.id=sp.event_id
+          and date_trunc('week',e.event_date::timestamp)=t.event_week
+          and array(select tag from unnest(e.operational_tags) tag
+            where tag like 'template-testing:%' or tag like 'rehearsal:%'
+            order by tag)=t.test_tags
+        join confirmation_messages cm on cm.scheduled_poll_id=sp.id
+        where cm.confirmation_send_type='weekly_summary' and cm.status<>'cancelled'
+          and sp.status<>'cancelled' and sp.telegram_poll_id is not null
+        order by e.event_date, cm.id
+      $$;
+    `;
+    await sql`revoke all on function public.weekly_confirmation_batch(uuid) from public, anon, authenticated`;
+    await sql`
       create or replace function public.apply_poll_response(
         p_update_id bigint, p_poll_id text, p_user_id bigint, p_username text,
         p_first_name text, p_last_name text, p_display_name text,
@@ -102,9 +136,11 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
 
         insert into telegram_users(telegram_user_id, telegram_username, first_name, last_name, display_name)
         values (p_user_id, p_username, p_first_name, p_last_name, p_display_name)
-        on conflict (telegram_user_id) do update set telegram_username=excluded.telegram_username,
-          first_name=excluded.first_name, last_name=excluded.last_name,
-          display_name=excluded.display_name, updated_at=now();
+        on conflict (telegram_user_id) do update set
+          telegram_username=coalesce(excluded.telegram_username, telegram_users.telegram_username),
+          first_name=coalesce(excluded.first_name, telegram_users.first_name),
+          last_name=coalesce(excluded.last_name, telegram_users.last_name),
+          display_name=coalesce(excluded.display_name, telegram_users.display_name), updated_at=now();
 
         insert into poll_response_events(event_id, scheduled_poll_id, telegram_poll_id,
           telegram_user_id, selected_option_ids, selected_shift_ids, qualifying_response,
@@ -136,8 +172,21 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
 
         update webhook_events set processing_status='processed', processed_at=clock_timestamp()
         where telegram_update_id=p_update_id;
-        update confirmation_messages set status='scheduled', resolved_send_at=clock_timestamp(), updated_at=now()
-        where scheduled_poll_id=v_poll.id and status in ('sent','updated');
+        -- Re-arm the full stable week and retain its original due time. Calling
+        -- clock_timestamp() per row would split the week into different batches.
+        update confirmation_messages cm
+        set status='scheduled', updated_at=now()
+        from confirmation_messages changed
+        where changed.scheduled_poll_id=v_poll.id
+          and changed.status in ('sent','updated')
+          and (
+            (changed.confirmation_send_type='weekly_summary'
+              and cm.id in (select b.id from weekly_confirmation_batch(changed.id) b)
+              and cm.status in ('sent','updated'))
+            or
+            (changed.confirmation_send_type<>'weekly_summary'
+              and cm.id=changed.id)
+          );
         return true;
       exception when others then
         update webhook_events set processing_status='failed', processed_at=clock_timestamp(), error=sqlerrm
@@ -196,6 +245,7 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
           select cm.id from confirmation_messages cm
           join scheduled_polls sp on sp.id=cm.scheduled_poll_id
           join events e on e.id=sp.event_id
+          join telegram_groups g on g.id=cm.telegram_group_id and g.enabled
           left join weekly_poll_schedules w on w.id=sp.weekly_schedule_id
           where cm.status in ('scheduled','failed') and cm.resolved_send_at <= now()
             -- Never announce an event whose Telegram poll was not successfully
@@ -206,11 +256,23 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
             and (w.id is null or not w.testing_mode or
               ('template-testing:' || w.testing_batch_id::text)=any(e.operational_tags))
           order by cm.resolved_send_at, cm.id
-          for update of cm skip locked limit greatest(1, least(p_limit, 50))
+          -- Lock the group while expanding seeds, so concurrent workers cannot
+          -- take disjoint days from the same weekly message.
+          for update of g skip locked limit greatest(1, least(p_limit, 50))
+        ), batch_candidates as (
+          select c.id from candidates c
+          union
+          select b.id from candidates c
+          cross join lateral weekly_confirmation_batch(c.id) b
+          where b.status in ('scheduled','failed') and b.resolved_send_at <= now()
+            and (b.claimed_at is null or b.claimed_at < now() - interval '10 minutes')
         ), claimed as (
           update confirmation_messages cm set status='sending', claim_token=gen_random_uuid(),
             claimed_at=now(), updated_at=now()
-          from candidates c where cm.id=c.id returning cm.*
+          from batch_candidates c where cm.id=c.id
+            and cm.status in ('scheduled','failed')
+            and (cm.claimed_at is null or cm.claimed_at < now() - interval '10 minutes')
+          returning cm.*
         )
         select c.id, c.event_id, c.scheduled_poll_id, coalesce(g.bot_ref::text, g.bot_id),
           g.telegram_chat_id, c.telegram_message_id, c.header_text, c.footer_text, c.resolved_send_at,
@@ -989,7 +1051,8 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
         p.status,p.qualifying_since,p.confirmed_position,p.waiting_list_position
         from poll_participants p join event_shifts s on s.id=p.shift_id
         left join telegram_users u on u.telegram_user_id=p.telegram_user_id
-        where p.event_id=${poll.event_id} order by s.display_order,p.qualifying_since,p.telegram_user_id`;
+        where p.event_id=${poll.event_id} and p.current_response
+        order by s.display_order,p.qualifying_since,p.telegram_user_id`;
       const audit = await sql`select s.label,a.telegram_user_id::text,a.previous_status,a.new_status,
         a.previous_position,a.new_position,a.qualifying_timestamp,a.reason,a.created_at
         from allocation_audit_log a join event_shifts s on s.id=a.shift_id
@@ -1054,7 +1117,7 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
       });
     },
     async retryConfirmation(id) {
-      const rows = await sql`update confirmation_messages set status='scheduled',resolved_send_at=now(),
+      const rows = await sql`update confirmation_messages set status='scheduled',
         last_error=null,updated_at=now() where id=${id}::uuid and status='failed' returning *`;
       return rows[0] || null;
     },
@@ -1289,6 +1352,7 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
       });
     },
     async applyScheduledPollResponse(args) {
+      await initPromise;
       const [row] = await sql`select apply_poll_response(${args.updateId},${args.pollId},
         ${args.userId},${args.username ?? null},${args.firstName ?? null},${args.lastName ?? null},
         ${args.displayName},${args.optionIds},${args.rawPayload},${args.botId}) as accepted`;
@@ -1341,7 +1405,17 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
       await initPromise;
       return sql`select * from claim_due_confirmations(${limit})`;
     },
+    async getWeeklyConfirmationBatch(id) {
+      await initPromise;
+      return sql`
+        select c.*, e.event_date::text, coalesce(g.bot_ref::text,g.bot_id) as service, g.telegram_chat_id
+        from weekly_confirmation_batch(${id}::uuid) c
+        join telegram_groups g on g.id=c.telegram_group_id and g.enabled
+        join events e on e.id=c.event_id
+        order by e.event_date,c.id`;
+    },
     async claimSpecificConfirmation(pollId) {
+      await initPromise;
       const [row] = await sql`
         with claimed as (
           update confirmation_messages cm set status='sending', claim_token=gen_random_uuid(),
@@ -1349,6 +1423,7 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
           where cm.scheduled_poll_id=${pollId}::uuid
             and cm.status in ('scheduled','failed')
             and cm.resolved_send_at <= now()
+            and cm.confirmation_send_type<>'weekly_summary'
           returning cm.*
         )
         select c.id, c.event_id, c.scheduled_poll_id, coalesce(g.bot_ref::text, g.bot_id) as service,
@@ -1359,9 +1434,10 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
       return row || null;
     },
     async claimSpecificConfirmationBatch(pollId) {
+      await initPromise;
       return sql`
         with target as (
-          select cm.resolved_send_at, cm.telegram_group_id, coalesce(g.bot_ref::text, g.bot_id) as bot_id
+          select cm.id
           from confirmation_messages cm
           join telegram_groups g on g.id=cm.telegram_group_id and g.enabled
           where cm.scheduled_poll_id=${pollId}::uuid
@@ -1369,14 +1445,18 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
             and cm.resolved_send_at <= now()
             and cm.confirmation_send_type='weekly_summary'
           limit 1
+          for update of g skip locked
+        ), candidates as (
+          select b.id from target t
+          cross join lateral weekly_confirmation_batch(t.id) b
+          where b.status in ('scheduled','failed') and b.resolved_send_at <= now()
+            and (b.claimed_at is null or b.claimed_at < now() - interval '10 minutes')
         ), claimed as (
           update confirmation_messages cm set status='sending', claim_token=gen_random_uuid(),
             claimed_at=now(), updated_at=now()
-          from target t
-          where cm.telegram_group_id=t.telegram_group_id
-            and cm.resolved_send_at=t.resolved_send_at
-            and cm.confirmation_send_type='weekly_summary'
+          from candidates c where cm.id=c.id
             and cm.status in ('scheduled','failed')
+            and (cm.claimed_at is null or cm.claimed_at < now() - interval '10 minutes')
           returning cm.*
         )
         select c.id, c.event_id, c.scheduled_poll_id, coalesce(g.bot_ref::text, g.bot_id) as service,

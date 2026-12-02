@@ -444,24 +444,47 @@ async function sendSingleConfirmation(db, telegram, confirmation) {
   return confirmation.id;
 }
 
-async function sendPsaBatchConfirmation(db, telegram, confirmations) {
+async function sendPsaBatchConfirmation(db, telegram, confirmations, batch = confirmations) {
   const items = [];
-  for (const confirmation of confirmations) {
+  for (const confirmation of batch) {
     items.push({
       confirmation,
-      eventDate: db.getEventDate ? await db.getEventDate(confirmation.event_id) : null,
+      eventDate: confirmation.event_date || (db.getEventDate ? await db.getEventDate(confirmation.event_id) : null),
       allocations: await db.getAllocation(confirmation.event_id),
     });
   }
   const html = buildPsaBatchConfirmationMessage(items, {
-    header: confirmations[0]?.header_text || 'Confirmed slots',
-    footer: confirmations[0]?.footer_text || 'take note pls',
+    header: batch[0]?.header_text || 'Confirmed slots',
+    footer: batch[0]?.footer_text || 'take note pls',
   });
-  const message = await telegram.sendMessage(confirmations[0].service, confirmations[0].telegram_chat_id, html);
+  const existingMessageId = batch.find((item) => item.telegram_message_id)?.telegram_message_id;
+  let messageId = existingMessageId;
+  let wasEdit = false;
+  if (existingMessageId) {
+    try {
+      await telegram.editMessage(confirmations[0].service, confirmations[0].telegram_chat_id,
+        existingMessageId, html);
+      wasEdit = true;
+    } catch (error) {
+      // Waiting-list-only votes can leave the rendered confirmed roster intact.
+      // Telegram rejects identical edits; that is success, not a new message.
+      if (/message is not modified/i.test(error.message)) {
+        wasEdit = true;
+      } else {
+        const message = await telegram.sendMessage(confirmations[0].service,
+          confirmations[0].telegram_chat_id, `<b>Updated confirmation</b>\n\n${html}`);
+        messageId = message.message_id;
+      }
+    }
+  } else {
+    const message = await telegram.sendMessage(confirmations[0].service,
+      confirmations[0].telegram_chat_id, html);
+    messageId = message.message_id;
+  }
   const completed = [];
   for (const confirmation of confirmations) {
     if (!await db.completeConfirmationSend(confirmation.id, confirmation.claim_token,
-      message.message_id, html, false)) {
+      messageId, html, wasEdit)) {
       throw new Error('Confirmation claim is no longer valid');
     }
     completed.push(confirmation.id);
@@ -487,12 +510,34 @@ function confirmationSendTypeForClaim(confirmation) {
 async function sendClaimedConfirmations(db, telegram, confirmations) {
   const completed = [];
   const batchedGroups = new Map();
+  const weeklyContexts = new Map();
   const singles = [];
   for (const confirmation of confirmations) {
     if (confirmationSendTypeForClaim(confirmation) === 'weekly_summary') {
-      const key = batchKey(confirmation);
-      if (!batchedGroups.has(key)) batchedGroups.set(key, []);
-      batchedGroups.get(key).push(confirmation);
+      // Claims are a work queue, not the contents of a weekly message. A retry,
+      // claim limit or late vote may provide only one day of a seven-day batch.
+      // Resolve the stable full batch before grouping, even if old retry times
+      // differ, and only complete the rows owned by this worker below.
+      try {
+        let batch = weeklyContexts.get(confirmation.id);
+        if (!batch) {
+          batch = db.getWeeklyConfirmationBatch
+            ? await db.getWeeklyConfirmationBatch(confirmation.id)
+            : [confirmation];
+          for (const row of batch) weeklyContexts.set(row.id, batch);
+        }
+        if (!batch.length) throw new Error('Weekly confirmation batch is unavailable');
+        const key = db.getWeeklyConfirmationBatch
+          ? JSON.stringify(batch.map((row) => row.id).sort())
+          : batchKey(confirmation);
+        if (!batchedGroups.has(key)) batchedGroups.set(key, { confirmations: [], batch: [] });
+        const group = batchedGroups.get(key);
+        group.confirmations.push(confirmation);
+        if (db.getWeeklyConfirmationBatch) group.batch = batch;
+        else group.batch.push(confirmation);
+      } catch (error) {
+        await db.failConfirmationSend(confirmation.id, confirmation.claim_token, error.message);
+      }
     } else {
       singles.push(confirmation);
     }
@@ -518,22 +563,20 @@ async function sendClaimedConfirmations(db, telegram, confirmations) {
     }
   }
 
-  // Weekly summaries group by resolved send time, so a test batch whose per-poll send times
-  // differ can split into several messages. Order those messages by their
-  // earliest event date too, so the batches themselves are not jumbled.
+  // Order separate weekly batches by their earliest event date too.
   const weeklyBatches = [];
-  for (const confirmations of batchedGroups.values()) {
+  for (const { confirmations, batch } of batchedGroups.values()) {
     let earliest = null;
-    for (const confirmation of confirmations) {
-      const eventDate = db.getEventDate ? await db.getEventDate(confirmation.event_id) : null;
+    for (const confirmation of batch) {
+      const eventDate = confirmation.event_date || (db.getEventDate ? await db.getEventDate(confirmation.event_id) : null);
       if (eventDate && (earliest === null || String(eventDate) < earliest)) earliest = String(eventDate);
     }
-    weeklyBatches.push({ confirmations, earliest: earliest || '' });
+    weeklyBatches.push({ confirmations, batch, earliest: earliest || '' });
   }
   weeklyBatches.sort((a, b) => a.earliest.localeCompare(b.earliest));
-  for (const { confirmations } of weeklyBatches) {
+  for (const { confirmations, batch } of weeklyBatches) {
     try {
-      completed.push(...await sendPsaBatchConfirmation(db, telegram, confirmations));
+      completed.push(...await sendPsaBatchConfirmation(db, telegram, confirmations, batch));
     } catch (error) {
       for (const confirmation of confirmations) {
         await db.failConfirmationSend(confirmation.id, confirmation.claim_token, error.message);

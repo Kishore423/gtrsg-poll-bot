@@ -1,0 +1,14 @@
+{
+  "nodeModulesDir": "auto",
+  "deploy": {
+    "install": "npm install",
+    "build": "npm run check",
+    "buildTimeout": "5m",
+    "runtime": {
+      "type": "dynamic",
+      "entrypoint": "./src/denoServer.js",
+      "args": ["--port", "8000"],
+      "cwd": "."
+    }
+  }
+}
