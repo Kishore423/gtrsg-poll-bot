@@ -314,14 +314,12 @@ The app currently ships BOTH, selected at runtime:
   order.
   `runScheduledPolls` drains partial claims up to its configured batch cap, so a
   weekly release cannot leave later due polls behind when a claim returns only
-  part of the batch. `claim_due_confirmations` requires a stored Telegram poll
+  part of the batch. `claim_due_confirmations_v2` requires a stored Telegram poll
   ID, preventing an unsent poll from producing an empty confirmation.
   Due-poll claims prioritize fresh `scheduled` rows before stale `failed`
   retries, preventing unrelated historical failures from blocking a new batch.
-  Keep the runtime SQL declaration aligned with the versioned function:
-  `claim_due_confirmations` returns `confirmation_send_type` before the claim
-  token. Apply function changes through Supabase migrations, which remain
-  reliable if a server startup connection times out.
+  Supabase migrations own the weekly vote and confirmation functions. The app
+  calls the v2 names directly, and a missing migration fails the call.
 - Allocation is capacity-bound, strictly first-come-first-served by vote arrival
   (`voted_at_ms`); a voter's original arrival survives edits; a retraction (empty
   `option_ids`) removes them.
@@ -431,7 +429,7 @@ The app currently ships BOTH, selected at runtime:
   Weekly-summary confirmations are one shared Telegram message: a vote change
   after sending re-arms the full `(group, weekly template, Monday-Sunday event
   week, testing context)` batch. Refreshes and retries retain original due times;
-  those timestamps are not batch identifiers. `weekly_confirmation_batch`
+  those timestamps are not batch identifiers. `weekly_confirmation_batch_v2`
   resolves every posted, non-cancelled poll day, independently of claim limits or
   differing retry timestamps. Due claims expand to the full due batch under a
   group lock. Keep that lock on the `telegram_groups` row: locking the seed
@@ -495,6 +493,26 @@ migrations are not rolled back and must stay backward-compatible. A rollback
 after the Git push leaves `main` ahead of production and requires a separate
 repair. `vercel.json` disables Vercel's automatic deployment from `main`;
 feature and `dev` previews remain enabled.
+
+**Weekly confirmation rollout and rollback.** Before approving a release that
+uses the v2 functions, obtain separate owner approval for the production database
+migration. Drain old scheduler and webhook workers during cutover: both app
+versions process the same poll data. Review the pending October 2 and December 1
+migrations, which replace legacy definitions, as well as
+`202612020001_version_weekly_confirmation_functions.sql`, which adds independent
+`public.weekly_confirmation_batch_v2(uuid)`, `public.apply_poll_response_v2`,
+and `public.claim_due_confirmations_v2(integer)`. Apply the outstanding migrations
+in order and verify the ledger, definitions, and app role's execute access before
+switching traffic. The release workflow does not apply migrations.
+
+For an application rollback, drain the new workers and switch traffic back to
+the earlier app. Leave the migrations and data in place. Old workers use the
+unversioned names and can restore their own definitions at startup. The v2
+definitions remain available when the new app is deployed again.
+For a separately authorized database downgrade after all v2 callers have
+stopped, the matching SQL file in `supabase/rollback/` drops only the three
+v2 functions. It leaves poll data and the migration ledger intact. Reconcile
+the ledger before using the Supabase CLI to reapply a manually reverted migration.
 
 Repository rulesets lock updates/deletions/force pushes to `main` and creation,
 updates, or deletion of `release-*` tags. Only deploy keys bypass these locks;
@@ -747,6 +765,9 @@ live only in Vercel env + the local (gitignored) `.env`.
   e.g. `docker run --pull never --network none --tmpfs /var/lib/postgresql/data
   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine`. It applies every
   migration to a fresh database through `docker exec` and drops it afterwards.
+  It seeds a delivered week before the confirmation migrations, restores the old
+  app's function definitions, and verifies a seven-day edit after re-upgrade. It
+  also exercises the optional v2 downgrade and reapplication on the same data.
   Besides batch, re-arm and isolation checks, it races independent sessions
   behind an advisory-lock barrier so each weekly batch must be claimed whole by
   one statement. It proves claim ownership, not exactly-once delivery across a
