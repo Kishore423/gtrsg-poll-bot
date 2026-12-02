@@ -14,6 +14,7 @@ function managedGroupRoute(botKey, { botRef = null } = {}) {
 // (scripts/dev-telegram.js) so both behave identically.
 async function processTelegramUpdate(db, service, update, { botRef = null } = {}) {
   const event = parseUpdate(update);
+  const botId = botRef || service;
   if (event.type === 'poll_vote' && db.getScheduledPollByTelegramId &&
       await db.getScheduledPollByTelegramId(event.pollId)) {
     const accepted = await db.applyScheduledPollResponse({
@@ -26,17 +27,23 @@ async function processTelegramUpdate(db, service, update, { botRef = null } = {}
       displayName: event.user.name,
       optionIds: event.optionIds,
       rawPayload: update,
-      botId: botRef || service,
+      botId,
     });
     return { handled: accepted ? 'poll_vote' : 'duplicate' };
   }
-  if (update.update_id !== undefined && db.beginWebhookEvent) {
-    const accepted = await db.beginWebhookEvent(update.update_id, botRef || service, event.type);
+  const handle = (repo) => applyGenericUpdate(repo, service, event, botRef);
+  if (update.update_id === undefined || !db.beginWebhookEvent) return handle(db);
+
+  return db.withWebhookTransaction(update.update_id, botId, async (tx) => {
+    const accepted = await tx.beginWebhookEvent(update.update_id, botId, event.type);
     if (!accepted) return { handled: 'duplicate' };
-  }
+    const result = await handle(tx);
+    await tx.finishWebhookEvent(update.update_id, botId, result.handled === 'ignore' ? 'ignored' : 'processed');
+    return result;
+  });
+}
 
-  try {
-
+async function applyGenericUpdate(db, service, event, botRef) {
   if (event.type === 'group_membership') {
     const route = managedGroupRoute(service, { botRef });
     if (['WHCL', 'PSA'].includes(service)) {
@@ -58,14 +65,10 @@ async function processTelegramUpdate(db, service, update, { botRef = null } = {}
         false,
       );
     }
-    const result = {
+    return {
       handled: 'group_membership',
       summary: `${service} bot ${event.active ? 'linked to' : 'removed from'} group ${event.title || event.chatId}`,
     };
-    if (update.update_id !== undefined && db.finishWebhookEvent) {
-      await db.finishWebhookEvent(update.update_id, 'processed');
-    }
-    return result;
   }
 
   if (event.type === 'group_seen') {
@@ -82,14 +85,10 @@ async function processTelegramUpdate(db, service, update, { botRef = null } = {}
         bot_ref: route.bot_ref,
       });
     }
-    const result = {
+    return {
       handled: 'group_seen',
       summary: `${service} bot saw group ${event.title || event.chatId}`,
     };
-    if (update.update_id !== undefined && db.finishWebhookEvent) {
-      await db.finishWebhookEvent(update.update_id, 'processed');
-    }
-    return result;
   }
 
   if (event.type === 'poll_vote') {
@@ -104,26 +103,13 @@ async function processTelegramUpdate(db, service, update, { botRef = null } = {}
       voted_at_ms: Date.now(),
       display_name: event.user.name,
     });
-    const result = {
+    return {
       handled: 'poll_vote',
       summary: `Vote: poll ${poll.id} ${event.user.name} -> ${optionNames.join(', ') || '(none)'}`,
     };
-    if (update.update_id !== undefined && db.finishWebhookEvent) {
-      await db.finishWebhookEvent(update.update_id, 'processed');
-    }
-    return result;
   }
 
-  if (update.update_id !== undefined && db.finishWebhookEvent) {
-    await db.finishWebhookEvent(update.update_id, 'ignored');
-  }
   return { handled: 'ignore' };
-  } catch (error) {
-    if (update.update_id !== undefined && db.finishWebhookEvent) {
-      await db.finishWebhookEvent(update.update_id, 'failed', error.message);
-    }
-    throw error;
-  }
 }
 
 module.exports = { processTelegramUpdate };

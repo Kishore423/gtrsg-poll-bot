@@ -112,6 +112,12 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
     }
   });
 
+  return createRepository(sql, initPromise);
+}
+
+// A webhook transaction gets the same repository methods bound to its connection.
+// It shares the initial startup promise and never runs schema setup again.
+function createRepository(sql, initPromise) {
   return {
     async insertSlot({ slot_date, time_start, time_end, slot_count, service = 'WHCL' }) {
       const [row] = await sql`insert into slots (slot_date,time_start,time_end,slot_count,service)
@@ -152,7 +158,10 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
       await sql`update polls set confirmed_at=now(),telegram_message_id=coalesce(${messageId},telegram_message_id) where id=${id}`;
     },
     async upsertVoterVote(pollId, { voter_id, option_names, voted_at_ms = Date.now(), display_name }) {
-      await sql.begin(async (tx) => {
+      // Legacy vote updates also run inside a webhook transaction. postgres.js
+      // offers savepoint() on a transaction and begin() on a pooled client.
+      const transact = sql.savepoint || sql.begin;
+      await transact(async (tx) => {
         const vid = String(voter_id);
         await tx`select id from polls where id=${pollId} for update`;
         if (option_names.length) {
@@ -182,14 +191,17 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
     },
     async getTarget(service) { const [r] = await sql`select * from targets where service=${service} and active`; return r || null; },
     async listTargets() { return sql`select service,chat_id::text,title,active from targets order by service`; },
-    async beginWebhookEvent(updateId, botId, updateType) {
-      const rows = await sql`insert into webhook_events (telegram_update_id,bot_id,update_type)
-        values (${updateId},${botId},${updateType}) on conflict (telegram_update_id) do nothing returning id`;
-      return rows.length === 1;
+    async withWebhookTransaction(updateId, botId, work) {
+      return sql.begin((tx) => work(createRepository(tx, initPromise)));
     },
-    async finishWebhookEvent(updateId, status = 'processed', error = null) {
+    async beginWebhookEvent(updateId, botId, updateType) {
+      const [row] = await sql`select public.begin_webhook_event_v2(
+        ${updateId}::bigint,${botId}::text,${updateType}::text) as accepted`;
+      return row.accepted;
+    },
+    async finishWebhookEvent(updateId, botId, status = 'processed', error = null) {
       await sql`update webhook_events set processing_status=${status},processed_at=clock_timestamp(),error=${error}
-        where telegram_update_id=${updateId}`;
+        where bot_id=${botId} and bot_update_id=${updateId}`;
     },
     async createScheduledEvent(payload, createdBy) {
       const [row] = await sql`select create_scheduled_event(${sql.json(payload)},${createdBy}::uuid) as id`;
@@ -1179,7 +1191,7 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
     },
     async applyScheduledPollResponse(args) {
       await initPromise;
-      const [row] = await sql`select public.apply_poll_response_v2(${args.updateId},${args.pollId},
+      const [row] = await sql`select public.apply_poll_response_v3(${args.updateId},${args.pollId},
         ${args.userId},${args.username ?? null},${args.firstName ?? null},${args.lastName ?? null},
         ${args.displayName},${args.optionIds},${args.rawPayload},${args.botId}) as accepted`;
       return row.accepted;

@@ -15,6 +15,17 @@ function todayIso() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+// The generic webhook handler only consumes the result of its receipt claim.
+// Buffer its target, group and vote mutations until every handler step succeeds.
+const webhookWrites = Symbol('webhookWrites');
+function commitWebhookWrite(repo, write) {
+  if (repo?.[webhookWrites]) {
+    repo[webhookWrites].push(write);
+    return;
+  }
+  return write();
+}
+
 function createMemoryDb() {
   const slots = [];
   const polls = [];
@@ -24,6 +35,7 @@ function createMemoryDb() {
   const telegramGroups = [];
   const pollExclusions = [];
   const webhookEvents = new Map();
+  const pendingWebhooks = new Map();
   // One Telegram bot per user. bot_name mirrors Telegram's own name (never an
   // independent app label) and the token is stored encrypted.
   const bots = [];
@@ -113,27 +125,29 @@ function createMemoryDb() {
     // voter's original arrival time survives later edits; deselected options are
     // removed. A re-selected option is treated as a fresh arrival.
     async upsertVoterVote(pollId, { voter_id, option_names, voted_at_ms = null, display_name = null }) {
-      const selected = new Set(option_names);
-      const existing = votes.filter((v) => v.poll_id === pollId && v.voter_id === String(voter_id));
-      for (const v of existing) {
-        if (!selected.has(v.option_name)) {
-          votes.splice(votes.indexOf(v), 1);
-        } else if (display_name) {
-          v.display_name = display_name;
+      return commitWebhookWrite(this, () => {
+        const selected = new Set(option_names);
+        const existing = votes.filter((v) => v.poll_id === pollId && v.voter_id === String(voter_id));
+        for (const v of existing) {
+          if (!selected.has(v.option_name)) {
+            votes.splice(votes.indexOf(v), 1);
+          } else if (display_name) {
+            v.display_name = display_name;
+          }
         }
-      }
-      const haveNames = new Set(existing.map((v) => v.option_name));
-      for (const name of selected) {
-        if (haveNames.has(name)) continue;
-        votes.push({
-          id: ++voteSeq,
-          poll_id: pollId,
-          option_name: name,
-          voter_id: String(voter_id),
-          display_name,
-          voted_at_ms: voted_at_ms ?? Date.now(),
-        });
-      }
+        const haveNames = new Set(existing.map((v) => v.option_name));
+        for (const name of selected) {
+          if (haveNames.has(name)) continue;
+          votes.push({
+            id: ++voteSeq,
+            poll_id: pollId,
+            option_name: name,
+            voter_id: String(voter_id),
+            display_name,
+            voted_at_ms: voted_at_ms ?? Date.now(),
+          });
+        }
+      });
     },
 
     // Ordered by arrival (voted_at_ms, then insertion id) - what FCFS runs on.
@@ -159,7 +173,9 @@ function createMemoryDb() {
 
     // The group each service's bot is in (auto-captured when the bot is added).
     async setTarget(service, { chat_id, title, active }) {
-      targets.set(service, { service, chat_id: String(chat_id), title: title ?? null, active: !!active });
+      return commitWebhookWrite(this, () => {
+        targets.set(service, { service, chat_id: String(chat_id), title: title ?? null, active: !!active });
+      });
     },
 
     async getTarget(service) {
@@ -522,45 +538,72 @@ function createMemoryDb() {
     },
 
     async upsertTelegramGroupFromWebhook({ telegram_chat_id, group_name, service, bot_id, bot_ref = null }) {
-      const chatId = String(telegram_chat_id);
-      const route = bot_ref || bot_id || service || 'PRIMARY';
-      let group = telegramGroups.find((item) =>
-        item.telegram_chat_id === chatId && String(item.bot_ref || item.bot_id) === String(route));
-      if (!group) {
-        group = {
-          id: `managed-group-${++telegramGroupSeq}`,
-          telegram_chat_id: chatId,
-          group_name,
-          service,
-          bot_id: bot_id || route,
-          bot_ref,
-          enabled: true,
-        };
-        telegramGroups.push(group);
-      } else {
-        Object.assign(group, { group_name, service, bot_ref: bot_ref || group.bot_ref, enabled: true });
-      }
-      return group.id;
+      return commitWebhookWrite(this, () => {
+        const chatId = String(telegram_chat_id);
+        const route = bot_ref || bot_id || service || 'PRIMARY';
+        let group = telegramGroups.find((item) =>
+          item.telegram_chat_id === chatId && String(item.bot_ref || item.bot_id) === String(route));
+        if (!group) {
+          group = {
+            id: `managed-group-${++telegramGroupSeq}`,
+            telegram_chat_id: chatId,
+            group_name,
+            service,
+            bot_id: bot_id || route,
+            bot_ref,
+            enabled: true,
+          };
+          telegramGroups.push(group);
+        } else {
+          Object.assign(group, { group_name, service, bot_ref: bot_ref || group.bot_ref, enabled: true });
+        }
+        return group.id;
+      });
     },
 
     async setTelegramGroupEnabledByChatAndBot(telegramChatId, botId, enabled) {
-      const group = telegramGroups.find((item) =>
-        item.telegram_chat_id === String(telegramChatId) &&
-        String(item.bot_ref || item.bot_id) === String(botId));
-      if (!group) return false;
-      group.enabled = Boolean(enabled);
-      return true;
+      return commitWebhookWrite(this, () => {
+        const group = telegramGroups.find((item) =>
+          item.telegram_chat_id === String(telegramChatId) &&
+          String(item.bot_ref || item.bot_id) === String(botId));
+        if (!group) return false;
+        group.enabled = Boolean(enabled);
+        return true;
+      });
     },
 
+    async withWebhookTransaction(updateId, botId, work) {
+      const key = `${botId}:${updateId}`;
+      // A concurrent delivery waits for its predecessor to finish. It may
+      // proceed if that attempt failed, just like a conflicting database insert.
+      while (pendingWebhooks.has(key)) await pendingWebhooks.get(key);
+      let release;
+      pendingWebhooks.set(key, new Promise((resolve) => { release = resolve; }));
+      const tx = Object.create(this);
+      tx[webhookWrites] = [];
+      const prior = webhookEvents.get(key);
+      try {
+        const result = await work(tx);
+        for (const write of tx[webhookWrites]) write();
+        return result;
+      } catch (error) {
+        if (prior) webhookEvents.set(key, prior);
+        else webhookEvents.delete(key);
+        throw error;
+      } finally {
+        pendingWebhooks.delete(key);
+        release();
+      }
+    },
     async beginWebhookEvent(updateId, botId, updateType) {
-      const key = String(updateId);
-      if (webhookEvents.has(key)) return false;
-      webhookEvents.set(key, { updateId: key, botId, updateType, status: 'processing' });
+      const key = `${botId}:${updateId}`;
+      const prior = webhookEvents.get(key);
+      if (prior && prior.status !== 'failed') return false;
+      webhookEvents.set(key, { updateId, botId, updateType, status: 'processing' });
       return true;
     },
-
-    async finishWebhookEvent(updateId, status = 'processed', error = null) {
-      const event = webhookEvents.get(String(updateId));
+    async finishWebhookEvent(updateId, botId, status = 'processed', error = null) {
+      const event = webhookEvents.get(`${botId}:${updateId}`);
       if (event) Object.assign(event, { status, error });
     },
   };

@@ -115,12 +115,12 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     }
 
     let nextChatId = -1001;
-    function newGroup() {
+    function newGroup(bot = 'PSA') {
       const group = randomUUID();
       const schedule = randomUUID();
       query(`
         insert into telegram_groups(id,telegram_chat_id,group_name,service,bot_id)
-          values ('${group}',${nextChatId--},'Fixture group','PSA','PSA');
+          values ('${group}',${nextChatId--},'Fixture group','${bot}','${bot}');
         insert into weekly_poll_schedules(id,telegram_group_id,poll_release_day_of_week,
           poll_release_time,confirmation_day_of_week,confirmation_time)
           values ('${schedule}','${group}',3,'17:00',5,'18:00');
@@ -155,7 +155,11 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     }
     const persistedWeek = seedBatch(newGroup(), '2026-12-14');
     const persistedIds = persistedWeek.map((row) => row.confirmation);
-    query(`update confirmation_messages cm set telegram_message_id=701,
+    // A vote already acknowledged by the old app must remain deduplicated
+    // when Telegram resends it after the bot-scoped migration.
+    assert.equal(query(`select apply_poll_response(9901,'poll-${persistedWeek[0].poll}',
+      9901,'old_staff','Old',null,'Old staff',array[0],'{}','PSA')`), 't');
+    query(`update confirmation_messages cm set status='sent',telegram_message_id=701,
       message_text='Old partial confirmation',
       resolved_send_at=now()-interval '1 day'
         + extract(day from e.event_date)::integer * interval '1 microsecond'
@@ -164,11 +168,57 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       from confirmation_messages where id=any(${idsSql(persistedIds)}) order by id`);
     const beforeUpgrade = persistedState();
     assert.equal(new Set(beforeUpgrade.map((row) => row.resolved_send_at)).size, 7);
-    for (const file of migrations.filter((name) => name >= firstConfirmationFix)) {
+    for (const file of migrations.filter((name) => name >= firstConfirmationFix && name <= versionedMigration)) {
       query(readFileSync(join(directory, file), 'utf8'));
     }
     assert.deepEqual(persistedState(), beforeUpgrade,
       'applying all confirmation migrations must preserve existing sent rows');
+
+    // Runs the real repository read path against the disposable database.
+    const executingRepository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
+      const literal = (value) => {
+        if (value == null) return 'null';
+        if (Array.isArray(value)) {
+          assert.ok(value.every(Number.isSafeInteger), 'fixture options must be integers');
+          return `array[${value.join(',')}]::integer[]`;
+        }
+        const text = typeof value === 'object' && !(value instanceof Date)
+          ? JSON.stringify(value) : String(value instanceof Date ? value.toISOString() : value);
+        return `'${text.replaceAll("'", "''")}'`;
+      };
+      const text = parts.reduce((sqlText, part, index) =>
+        sqlText + (index ? literal(values[index - 1]) : '') + part, '');
+      if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
+      if (/^\s*update (?:public\.)?webhook_events\b/i.test(text)) {
+        query(text);
+        return Promise.resolve([]);
+      }
+      assert.match(text, /^\s*(select|with)\b/i);
+      return Promise.resolve(rows(text));
+    } });
+
+    // Exercise this migration's own optional down/up at its historical schema
+    // boundary. The remaining tests use the fully upgraded database.
+    await t.test('populated upgrade survives old-app startup, app rollback, SQL downgrade, and re-upgrade',
+      exerciseConfirmationMigration);
+    const v3Signature = 'public.apply_poll_response_v3(bigint,text,bigint,text,text,text,text,integer[],jsonb,text)';
+    const historicalVote = {
+      updateId: 9901, pollId: `poll-${persistedWeek[0].poll}`, userId: 9901, botId: 'PSA',
+      displayName: 'Old staff', optionIds: [0], rawPayload: {},
+    };
+    assert.equal(query(`select to_regprocedure('${v3Signature}') is null`), 't');
+    await assert.rejects(() => executingRepository.applyScheduledPollResponse(historicalVote),
+      /function public\.apply_poll_response_v3\([^)]*\) does not exist/,
+      'the new app must refuse the earlier database even though v2 exists');
+    for (const file of migrations.filter((name) => name > versionedMigration)) {
+      query(readFileSync(join(directory, file), 'utf8'));
+    }
+    assert.equal(query(`select to_regprocedure('${v3Signature}') is not null`), 't');
+    for (const role of ['anon', 'authenticated']) {
+      assert.equal(query(`select has_function_privilege('${role}','${v3Signature}','EXECUTE')`), 'f');
+    }
+    assert.equal(await executingRepository.applyScheduledPollResponse(historicalVote), false,
+      'the upgraded repository must recognize the previously accepted vote');
 
     const owner = newGroup();
     const ownerChatId = query(`select telegram_chat_id from telegram_groups where id='${owner.group}'`);
@@ -194,15 +244,6 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       repositorySql = parts.reduce((text, part, index) => text + (index ?
         `'${String(values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
       return Promise.resolve([]);
-    } });
-    // Runs the real repository read path against the disposable database.
-    const executingRepository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
-      const text = parts.reduce((sqlText, part, index) => sqlText + (index ?
-        `'${String(values[index - 1] instanceof Date
-          ? values[index - 1].toISOString() : values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
-      if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
-      assert.match(text, /^\s*(select|with)\b/i, 'poll details must only read');
-      return Promise.resolve(rows(text));
     } });
 
     await t.test('batch context excludes other tenants, weeks, tests, and custom polls', () => {
@@ -290,7 +331,9 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
         where not (id=any(${idsSql(confirmationIds)})) order by id`);
       const before = others();
       assert.equal(before.length, 49, 'fixture should hold seven non-target weekly batches');
-      assert.ok(before.every((row) => row.status === 'sent'));
+      // The pre-migration week was already edited during the rollback rehearsal.
+      const previouslyEdited = new Set(persistedIds);
+      assert.ok(before.every((row) => row.status === (previouslyEdited.has(row.id) ? 'updated' : 'sent')));
       assert.equal(query(`select apply_poll_response_v2(3,'poll-${batch[3].poll}',
         43,'other_user','Other',null,'Other',array[0],'{}','PSA')`), 't');
       assert.equal(query(`select count(*) from confirmation_messages
@@ -553,7 +596,97 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       }
     });
 
-    await t.test('populated upgrade survives old-app startup, app rollback, SQL downgrade, and re-upgrade', async () => {
+    const whcl = seedBatch(newGroup('WHCL'))[0];
+    const psa = persistedWeek[0];
+    const vote = (id, bot, poll, voter, fn = 'apply_poll_response_v3') => `select public.${fn}(
+      ${id},'poll-${poll.poll}',${voter},null,'Fixture',null,'Fixture',array[0],'{}','${bot}')`;
+    const voteBots = (id) => rows(`select bot_id from poll_response_events
+      where telegram_update_id=${id} order by bot_id`).map((r) => r.bot_id);
+    const receipts = (id) => rows(`select bot_id,processing_status,error from webhook_events
+      where bot_update_id=${id} order by bot_id`);
+
+    await t.test('a historical vote retains its bot and idempotency through upgrade and app rollback', () => {
+      assert.deepEqual(voteBots(9901), ['PSA']);
+      assert.equal(query(vote(9901, 'PSA', psa, 9901, 'apply_poll_response_v2')), 'f');
+      assert.equal(query(vote(9901, 'WHCL', whcl, 9901)), 't');
+      assert.deepEqual(voteBots(9901), ['PSA', 'WHCL']);
+      // An archived app still writes both legacy tables without the new columns.
+      assert.equal(query(`select apply_poll_response(9902,'poll-${psa.poll}',9902,
+        null,'Old',null,'Old',array[0],'{}','PSA')`), 't');
+      assert.equal(query(vote(9902, 'PSA', psa, 9902)), 'f');
+      assert.deepEqual(voteBots(9902), ['PSA']);
+    });
+
+    await t.test('simultaneous deliveries with the same update number record one vote per bot', async () => {
+      const barrier = await holdBarrier();
+      try {
+        const deliveries = [vote(9903, 'PSA', psa, 9903), vote(9903, 'WHCL', whcl, 9903),
+          vote(9903, 'PSA', psa, 9903)];
+        const runs = Promise.all(deliveries.map((stmt) => queryAsync(barrier.gate + stmt)));
+        runs.catch(() => {});
+        await barrier.releaseWhenQueued(deliveries.length);
+        const [first, otherBot, replay] = await runs;
+        assert.deepEqual([first, replay].sort(), ['f', 't']);
+        assert.equal(otherBot, 't');
+      } finally {
+        barrier.close();
+      }
+      assert.equal(query(vote(9903, 'WHCL', whcl, 9903)), 'f');
+      assert.deepEqual(voteBots(9903), ['PSA', 'WHCL']);
+      assert.deepEqual(receipts(9903), [
+        { bot_id: 'PSA', processing_status: 'processed', error: null },
+        { bot_id: 'WHCL', processing_status: 'processed', error: null },
+      ]);
+    });
+
+    await t.test('a database error rolls back the vote and receipt; retry applies exactly once', async () => {
+      // Fail after the function has inserted the receipt, user and response.
+      query(`create function fixture_interrupt_vote() returns trigger language plpgsql as $$
+        begin raise exception 'temporary fixture vote failure'; end $$;
+        create trigger fixture_interrupt_vote before insert on poll_participants
+        for each row when (new.telegram_user_id=9904) execute function fixture_interrupt_vote();`);
+      const retry = vote(9904, 'PSA', psa, 9904);
+      try {
+        await assert.rejects(queryAsync(retry), /temporary fixture vote failure/);
+        assert.deepEqual(receipts(9904), []);
+        assert.deepEqual(voteBots(9904), []);
+        assert.equal(query('select count(*) from telegram_users where telegram_user_id=9904'), '0');
+      } finally {
+        query('drop trigger fixture_interrupt_vote on poll_participants; drop function fixture_interrupt_vote();');
+      }
+      assert.equal(query(retry), 't');
+      assert.equal(query(retry), 'f');
+      assert.deepEqual(voteBots(9904), ['PSA']);
+      assert.deepEqual(receipts(9904), [{ bot_id: 'PSA', processing_status: 'processed', error: null }]);
+      assert.equal(query(`select count(*) from poll_participants where event_id='${psa.event}'
+        and telegram_user_id=9904 and status='confirmed'`), '1');
+    });
+
+    await t.test('generic begin and finish isolate bot statuses even beside a legacy worker', async () => {
+      // This is the old worker's real conflict target and unscoped finish predicate.
+      const legacyBegin = `insert into webhook_events (telegram_update_id, bot_id, update_type)
+        values (9905,'PSA','group_seen') on conflict (telegram_update_id) do nothing returning id`;
+      assert.ok(query(legacyBegin));
+      assert.equal(await executingRepository.beginWebhookEvent(9905, 'WHCL', 'group_seen'), true);
+      assert.equal(await executingRepository.beginWebhookEvent(9905, 'WHCL', 'group_seen'), false);
+      await executingRepository.finishWebhookEvent(9905, 'WHCL', 'failed', 'temporary fixture error');
+      assert.deepEqual(receipts(9905), [
+        { bot_id: 'PSA', processing_status: 'processing', error: null },
+        { bot_id: 'WHCL', processing_status: 'failed', error: 'temporary fixture error' },
+      ]);
+      query("update webhook_events set processing_status='processed',processed_at=now() where telegram_update_id=9905");
+      assert.equal(await executingRepository.beginWebhookEvent(9905, 'WHCL', 'group_seen'), true);
+      await executingRepository.finishWebhookEvent(9905, 'WHCL', 'ignored');
+      assert.equal(query(legacyBegin), '');
+      assert.equal(await executingRepository.beginWebhookEvent(9905, 'PSA', 'group_seen'), false);
+      assert.equal(await executingRepository.beginWebhookEvent(9905, 'WHCL', 'group_seen'), false);
+      assert.deepEqual(receipts(9905), [
+        { bot_id: 'PSA', processing_status: 'processed', error: null },
+        { bot_id: 'WHCL', processing_status: 'ignored', error: null },
+      ]);
+    });
+
+    async function exerciseConfirmationMigration() {
       const signatures = [
         'public.weekly_confirmation_batch_v2(uuid)',
         'public.apply_poll_response_v2(bigint,text,bigint,text,text,text,text,integer[],jsonb,text)',
@@ -687,7 +820,7 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       assert.deepEqual(persistedState(), completed,
         'reapplying the additive migration must not rewrite a delivered week');
       assert.deepEqual(persistedBatchIds(), expected);
-    });
+    }
   } finally {
     for (const session of sessions) session.kill();
     docker('dropdb', '-U', 'postgres', '--force', database);
