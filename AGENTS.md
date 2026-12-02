@@ -331,7 +331,11 @@ Feature branches enter `dev` through a pull request. The required checks are
 **Static checks**, **Unit tests and coverage**, **Integration tests**,
 **Dependency audit**, **Dependency review**, **Secret scan**, **CodeQL analysis**,
 and the Vercel preview check **Vercel**. `dev` requires an up-to-date PR with
-zero approving reviews; admins cannot bypass it. Dependabot targets `dev`.
+zero approving reviews and linear history. When opening a PR from `Kishore`,
+`Natalie` or another feature branch, select **Enable auto-merge** and **Squash
+and merge**, or run `gh pr merge <number> --auto --squash`. GitHub merges
+as soon as the required checks pass and other branch rules are satisfied.
+A PR that is already green can merge immediately. Dependabot targets `dev`.
 
 Every push to `dev` starts `.github/workflows/release.yml`: **E2E tests** use
 the seeded, in-memory preview with a fake Telegram client. Only after they pass
@@ -344,6 +348,16 @@ job replaces an older pending job. A guard after approval refuses stale `dev`
 SHAs, because the first job waiting for approval may still hold the running
 concurrency slot. Merge feature PRs into `dev` by squash or rebase: the guard
 rejects merge commits before fast-forwarding `main` to preserve linear history.
+
+For a release, review the open PR from this repository's `dev` to `main`
+and submit an **Approve** review before approving the production job.
+The PR needs a current approval from Kishore423 or natalielim2911 for the
+commit that passed E2E. GitHub lets authors comment on their own PRs and
+requires another account to submit the formal approval. A new `dev` commit
+needs a fresh approval. The job checks the PR before the build, again before
+Vercel promotion, and immediately before the deploy key advances `main`.
+If the environment was approved too early, approve the PR first, then rerun
+the failed job and review its deployment request.
 
 After approval, the job verifies `dev` can fast-forward `main`, pulls the Vercel
 production environment, builds, stages a production deployment without assigning
@@ -369,8 +383,8 @@ against the seeded local preview, and `npm run test:smoke` with `E2E_BASE_URL`
 pointing to an approved deployment. Smoke requests are GET-only and never log
 in. The repository owner must add `VERCEL_TOKEN` to the `production`
 environment, create a Vercel Protection Bypass for Automation secret and add
-`VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, merge the PR into
-`dev`, then approve the first production job while watching it.
+`VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, and watch the
+first production run after the release PR and environment have been approved.
 
 ## 2026-08-05 fixes (multi-tenant bugs + deployment sheet)
 

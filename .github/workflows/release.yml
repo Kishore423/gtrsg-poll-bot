@@ -27,11 +27,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "E2E passed for \`$GITHUB_SHA\`. [Review dev → main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...dev) before approving the production deployment." >> "$GITHUB_STEP_SUMMARY"
 
   promote:
     name: Promote to production
     needs: e2e
     if: ${{ needs.e2e.result == 'success' }}
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     environment: production
     concurrency:
@@ -46,6 +50,23 @@ jobs:
         with:
           fetch-depth: 0
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+
+      - name: Find the open dev to main release PR
+        id: release_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:dev" \
+            --jq 'if length == 1 then .[0].number else error("Expected one open dev to main release PR") end')"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release PR approval for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
+        run: node scripts/ci/verify-release-review.js
 
       - name: Guard tested SHA, newest dev, and linear fast-forward
         env:
@@ -129,11 +150,15 @@ jobs:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: npm run test:smoke
 
-      - name: Recheck newest dev commit before promotion
+      - name: Recheck dev and PR approval before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
           test "$(git rev-parse refs/remotes/origin/dev)" = "$GITHUB_SHA"
+          node scripts/ci/verify-release-review.js
 
       - name: Promote staged deployment
         id: promote
@@ -147,10 +172,14 @@ jobs:
         id: push_main
         if: ${{ steps.promote.outcome == 'success' }}
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ steps.release_pr.outputs.number }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor refs/remotes/origin/main "$GITHUB_SHA"
+          node scripts/ci/verify-release-review.js
           git push origin "$GITHUB_SHA:refs/heads/main"
 
       - name: Create and push annotated release tag
