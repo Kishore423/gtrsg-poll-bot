@@ -26,6 +26,8 @@
     "test:integration": "node --test test/weeklyConfirmationPostgres.test.js",
     "test:e2e": "playwright test --project=local",
     "test:smoke": "playwright test --project=smoke",
+    "release:package": "node scripts/ci/release-artifact.js package",
+    "release:smoke": "node scripts/ci/release-artifact.js smoke",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=65 --test-coverage-functions=80"
   },
   "dependencies": {
