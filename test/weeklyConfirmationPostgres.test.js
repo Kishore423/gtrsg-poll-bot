@@ -686,6 +686,39 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       ]);
     });
 
+    await t.test('rate-limited edits retain their message and due time across workers and manual retries', async () => {
+      const rehearsal = randomUUID();
+      const [target] = seedBatch(newGroup(), '2026-12-28', [`rehearsal:${rehearsal}`, 'rehearsal-clear:0']);
+      const token = randomUUID();
+      const targetRow = `from confirmation_messages where id='${target.confirmation}'`;
+      const originalDue = query(`select resolved_send_at ${targetRow}`);
+      query(`update confirmation_messages set status='sending', claimed_at=now(), claim_token='${token}',
+        telegram_message_id=77 where id='${target.confirmation}'`);
+      await repository.failConfirmationSend(target.confirmation, randomUUID(), 'stale worker', 3600);
+      query(repositorySql);
+      assert.equal(query(`select status ${targetRow}`), 'sending');
+      await repository.failConfirmationSend(target.confirmation, token, 'rate limited', 3600);
+      query(repositorySql);
+      assert.equal(query(`select status || '|' || retry_count || '|' || telegram_message_id ${targetRow}`), 'failed|1|77');
+      assert.equal(query(`select resolved_send_at ${targetRow}`), originalDue);
+      assert.equal(query(`select count(*) from claim_due_confirmations_v2(50) where id='${target.confirmation}'`), '0');
+      await repository.getWeeklyConfirmationBatch(target.confirmation);
+      const cooling = rows(repositorySql).find(row => row.id === target.confirmation);
+      assert.ok(cooling.edit_retry_after > 3500 && cooling.edit_retry_after <= 3600);
+      await repository.claimSpecificConfirmationBatch(target.poll);
+      assert.equal(query(repositorySql), '');
+      await repository.claimTemplateRehearsalConfirmations(rehearsal);
+      assert.equal(query(repositorySql), '');
+      query(`update confirmation_messages set confirmation_send_type='per_event_day' where id='${target.confirmation}'`);
+      await repository.claimSpecificConfirmation(target.poll);
+      assert.equal(query(repositorySql), '');
+      // Advance this row's eligibility without making the test sleep for an hour.
+      query(`update confirmation_messages set claimed_at=claimed_at-interval '61 minutes'
+        where id='${target.confirmation}'`);
+      assert.equal(query(`select telegram_message_id from claim_due_confirmations_v2(50)
+        where id='${target.confirmation}'`), '77');
+    });
+
     async function exerciseConfirmationMigration() {
       const signatures = [
         'public.weekly_confirmation_batch_v2(uuid)',

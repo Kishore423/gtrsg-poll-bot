@@ -421,11 +421,24 @@ async function sendConfirmationMessage(telegram, confirmation, existingMessageId
       if (/message is not modified/i.test(error?.message)) {
         return { messageId: existingMessageId, wasEdit: true };
       }
+      // A timeout can arrive after Telegram applied the edit. Only replace
+      // the message when Telegram explicitly rejects the original as a target.
+      const unavailable = /^Bad Request: (?:message to edit not found|message (?:can't|cannot) be edited)$/i;
+      if (error?.telegramCode !== 400 || !unavailable.test(error.telegramDescription)) throw error;
     }
   }
   const text = existingMessageId ? `<b>Updated confirmation</b>\n\n${html}` : html;
   const message = await telegram.sendMessage(service, chatId, text);
   return { messageId: message.message_id, wasEdit: false };
+}
+
+function failConfirmationClaim(db, confirmation, error) {
+  const { id, claim_token } = confirmation;
+  if (error.telegramMethod === 'editMessageText' && error.telegramCode === 429 &&
+      Number.isSafeInteger(error.retryAfter) && error.retryAfter > 0) {
+    return db.failConfirmationSend(id, claim_token, error.message, error.retryAfter);
+  }
+  return db.failConfirmationSend(id, claim_token, error.message);
 }
 
 async function sendSingleConfirmation(db, telegram, confirmation) {
@@ -542,7 +555,7 @@ async function sendClaimedConfirmations(db, telegram, confirmations) {
     try {
       completed.push(await sendSingleConfirmation(db, telegram, confirmation));
     } catch (error) {
-      await db.failConfirmationSend(confirmation.id, confirmation.claim_token, error.message);
+      await failConfirmationClaim(db, confirmation, error);
     }
   }
 
@@ -558,11 +571,19 @@ async function sendClaimedConfirmations(db, telegram, confirmations) {
   }
   weeklyBatches.sort((a, b) => a.earliest.localeCompare(b.earliest));
   for (const { confirmations, batch } of weeklyBatches) {
+    // A newly due day can share the message of a different, rate-limited day.
+    const remaining = Math.max(...batch.map((row) => row.edit_retry_after || 0));
+    if (remaining > 0) {
+      for (const row of confirmations) {
+        await db.failConfirmationSend(row.id, row.claim_token, 'Weekly confirmation edit is rate limited', remaining);
+      }
+      continue;
+    }
     try {
       completed.push(...await sendPsaBatchConfirmation(db, telegram, confirmations, batch));
     } catch (error) {
       for (const confirmation of confirmations) {
-        await db.failConfirmationSend(confirmation.id, confirmation.claim_token, error.message);
+        await failConfirmationClaim(db, confirmation, error);
       }
     }
   }

@@ -443,6 +443,12 @@ The app currently ships BOTH, selected at runtime:
   omit those optional fields. Daily and weekly confirmations retain their existing
   Telegram message ID when Telegram reports an unchanged edit. Complete that
   claim without sending a replacement.
+  Each edit delivery makes up to three attempts on that ID. Timeouts use backoff.
+  Telegram 429 delays up to 15 seconds are honored inline; longer waits or a
+  final 429 with a delay defer the claim until at least that interval has elapsed.
+  Weekly siblings sharing a message respect the same cooldown. Failed edits
+  retain their stored ID. Send a replacement only on Telegram's explicit
+  missing-message or uneditable-message response.
 ### Git and CI/CD
 
 Feature branches enter `dev` through a pull request. The required checks are
