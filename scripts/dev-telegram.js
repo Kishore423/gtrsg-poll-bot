@@ -32,8 +32,8 @@ async function pollLoop(db, telegram, service) {
         allowed_updates: ALLOWED,
       });
       for (const update of updates) {
-        offset = update.update_id + 1;
         const result = await processTelegramUpdate(db, service, update);
+        offset = update.update_id + 1;
         if (result.summary) console.log(`[${service}] ${result.summary}`);
       }
     } catch (err) {

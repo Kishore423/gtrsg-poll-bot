@@ -2063,6 +2063,88 @@ test('duplicate webhook update is processed exactly once', async () => {
   });
 });
 
+test('separate bots process matching update IDs and finish only their own receipt', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const id = 501;
+    const body = { update_id: id, message: { chat: { id: -55, title: 'Both bots', type: 'group' } } };
+    const post = (bot) => fetch(`${baseUrl}/api/telegram/${bot}`, json('POST', body));
+    const results = await Promise.all([post('WHCL'), post('PSA')]);
+    assert.deepEqual(results.map((response) => response.status), [200, 200]);
+    assert.deepEqual((await db.listTelegramGroups()).map((row) => row.bot_id).sort(), ['PSA', 'WHCL']);
+
+    await db.finishWebhookEvent(id, 'WHCL', 'failed', 'temporary group-capture failure');
+    body.message.chat.title = 'Retry only on WHCL';
+    assert.equal((await post('PSA')).status, 200);
+    assert.equal((await post('WHCL')).status, 200);
+    assert.equal((await db.getTarget('PSA')).title, 'Both bots');
+    assert.equal((await db.getTarget('WHCL')).title, 'Retry only on WHCL');
+  });
+});
+
+test('a failing group webhook can be redelivered while its first delivery is in progress', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const arrived = Promise.withResolvers();
+    const transaction = db.withWebhookTransaction.bind(db);
+    let deliveries = 0;
+    db.withWebhookTransaction = (...args) => {
+      if (++deliveries === 2) arrived.resolve();
+      return transaction(...args);
+    };
+    let attempts = 0;
+    const upsert = db.upsertTelegramGroupFromWebhook;
+    db.upsertTelegramGroupFromWebhook = async function (group) {
+      if (++attempts === 1) {
+        started.resolve();
+        await release.promise;
+        throw new Error('temporary group write failure');
+      }
+      return upsert.call(this, group);
+    };
+    const body = { update_id: 502, message: { chat: { id: -57, title: 'Retry me', type: 'group' } } };
+    const post = () => fetch(`${baseUrl}/api/telegram/PSA`, json('POST', body));
+    const first = post();
+    await started.promise;
+    const second = post();
+    try {
+      await arrived.promise;
+      assert.equal(await db.getTarget('PSA'), null, 'uncommitted target must remain invisible');
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await first).status, 500);
+    assert.equal((await second).status, 200);
+    assert.equal((await post()).status, 200);
+    assert.equal(attempts, 2);
+    assert.equal((await db.listTelegramGroups()).length, 1);
+  });
+});
+
+test('a managed vote database failure reaches Telegram as HTTP 500 and allows redelivery', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const body = {
+      update_id: 503,
+      poll_answer: { poll_id: 'fixture', user: { id: 9, first_name: 'Voter' }, option_ids: [0] },
+    };
+    db.getScheduledPollByTelegramId = async () => ({ id: 'test' });
+    const saved = [];
+    let attempts = 0;
+    db.applyScheduledPollResponse = async (vote) => {
+      if (++attempts === 1) throw new Error('temporary vote write failure');
+      if (saved.length) return false;
+      saved.push([vote.botId, vote.updateId]);
+      return true;
+    };
+    const post = () => fetch(`${baseUrl}/api/telegram/PSA`, json('POST', body));
+    assert.equal((await post()).status, 500);
+    assert.deepEqual(saved, []);
+    assert.equal((await post()).status, 200);
+    assert.equal((await post()).status, 200);
+    assert.deepEqual(saved, [['PSA', 503]]);
+  });
+});
+
 test('malformed webhook update is rejected', async () => {
   await withServer(async ({ baseUrl }) => {
     assert.equal((await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', { poll_answer: {} }))).status, 400);

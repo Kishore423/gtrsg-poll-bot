@@ -1832,7 +1832,7 @@ function createServer(db, telegram, options = {}) {
       ? { handled: 'ignored_login_bot_update' }
       : await processTelegramUpdate(db, service, req.body, { botRef }));
     if (result.summary) console.log(result.summary);
-    // Always 200 so Telegram doesn't retry.
+    // Acknowledge only a completed handler. Storage failures reach the HTTP error handler for retry.
     res.status(200).json({ ok: true });
   }));
 

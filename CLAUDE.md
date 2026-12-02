@@ -498,6 +498,28 @@ and `public.claim_due_confirmations_v2(integer)`. Apply the outstanding migratio
 in order and verify the ledger, definitions, and app role's execute access before
 switching traffic. The release workflow does not apply migrations.
 
+**Bot-scoped webhook receipts.** Apply
+`202612020002_scope_webhook_update_ids.sql` after the three migrations above.
+Telegram may deliver the same numeric update ID to different bots. Use the
+authenticated bot route and the original update number as the receipt key.
+In `webhook_events`, `bot_update_id` is always the Telegram number. The
+nullable `telegram_update_id` preserves the older app's global conflict target
+for one bot per number. Vote history keeps the actual `telegram_update_id`
+and records the bot. The migration attributes existing vote history using its
+original webhook receipt. Resolve any reported missing receipt before cutover.
+
+The new worker calls `apply_poll_response_v3` for managed votes and
+`begin_webhook_event_v2(bigint,text,text)` for other updates. Both require the
+bot-scoping migration. An older database rejects these calls before it can
+acknowledge a delivery. On the upgraded database the v2 vote entry point used
+by the previous app forwards to v3. Verify the new function definitions, the
+app role's execute privileges, and its ability to read, insert, and update
+webhook receipts. Completions are scoped to the same bot. Generic webhook processing commits the receipt, group or legacy vote
+writes, and completion in one transaction. A managed vote, its receipt, and
+its allocation changes also commit together. An unexpected database error must reach
+the webhook as a retryable failure. A successful replay must record one vote.
+Group membership and group capture use the same scoped receipt key.
+
 For an application rollback, drain the new workers and switch traffic back to
 the earlier app. Leave the migrations and data in place. Old workers use the
 unversioned names and can restore their own definitions at startup. The v2
@@ -506,6 +528,13 @@ For a separately authorized database downgrade after all v2 callers have
 stopped, the matching SQL file in `supabase/rollback/` drops only the three
 v2 functions. It leaves poll data and the migration ledger intact. Reconcile
 the ledger before using the Supabase CLI to reapply a manually reverted migration.
+
+After the bot-scoping migration, keep the expanded tables and receipt functions
+in place on an application rollback. Older code can process fresh IDs but
+retains its original cross-bot duplicate limitation. Reapplying the older
+weekly SQL alone also restores its old vote-error behavior. A database downgrade
+requires a separately reviewed plan preserving both bots' records once they
+share an update number.
 
 Repository rulesets lock updates/deletions/force pushes to `main` and creation,
 updates, or deletion of `release-*` tags. Only deploy keys bypass these locks;
