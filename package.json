@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node scripts/local-readonly-server.js",
     "start:memory": "node src/localServer.js",
+    "start:deno": "node src/denoServer.js",
     "start:readonly": "node scripts/local-readonly-server.js",
     "setup:local-readonly": "node scripts/setup-local-readonly.js",
     "verify:local-readonly": "node scripts/verify-local-readonly.js",
@@ -21,6 +22,10 @@
     "lint": "npm run check",
     "verify:migration": "node scripts/verify-migration.js",
     "test": "node --test",
+    "test:unit": "node --test",
+    "test:integration": "node --test test/weeklyConfirmationPostgres.test.js",
+    "test:e2e": "playwright test --project=local",
+    "test:smoke": "playwright test --project=smoke",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=65 --test-coverage-functions=80"
   },
   "dependencies": {
@@ -38,5 +43,8 @@
   },
   "engines": {
     "node": "24.x"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.2"
   }
 }

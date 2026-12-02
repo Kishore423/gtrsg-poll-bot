@@ -1,0 +1,533 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { readFileSync, readdirSync } = require('node:fs');
+const { join } = require('node:path');
+
+// Opt in with a disposable local PostgreSQL container. No production URL,
+// credentials, host ports, or existing databases are used by this test.
+const container = process.env.WEEKLY_CONFIRMATION_TEST_CONTAINER;
+
+test('PostgreSQL keeps seven-day confirmation batches complete', {
+  skip: !container && 'Set WEEKLY_CONFIRMATION_TEST_CONTAINER to a disposable local PostgreSQL container',
+}, async (t) => {
+  // Keep integration-only modules out of the unit-test coverage run when this
+  // suite is skipped. Real PostgreSQL verification opts in separately below.
+  const { createPostgresDb } = require('../src/db/postgres');
+  const { runScheduledConfirmations } = require('../src/productionScheduler');
+  const database = `weekly_confirmation_${randomUUID().replaceAll('-', '')}`;
+  const docker = (...args) => execFileSync('docker', ['exec', container, ...args], { encoding: 'utf8' });
+  const query = (sql) => execFileSync('docker', [
+    'exec', '-i', container, 'psql', '-U', 'postgres', '-d', database,
+    '--no-psqlrc', '--quiet', '--tuples-only', '--no-align', '--set', 'ON_ERROR_STOP=1',
+  ], { input: sql, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim();
+  const idsSql = (ids) => `array[${ids.map((id) => `'${id}'`).join(',')}]::uuid[]`;
+  const rows = (sql) => JSON.parse(query(`select coalesce(json_agg(r), '[]'::json) from (${sql}) r;`));
+  // Independent PostgreSQL sessions for the concurrency tests. Every session is
+  // tracked so a failure cannot leave one running; dropdb --force ends the rest.
+  const sessions = new Set();
+  const psqlArgs = () => ['exec', '-i', container, 'psql', '-U', 'postgres', '-d', database,
+    '--no-psqlrc', '--quiet', '--tuples-only', '--no-align', '--set', 'ON_ERROR_STOP=1'];
+  const openSession = () => {
+    const child = spawn('docker', psqlArgs(), { stdio: ['pipe', 'pipe', 'pipe'] });
+    sessions.add(child);
+    child.closed = new Promise((resolve) => child.on('close', () => { sessions.delete(child); resolve(); }));
+    return child;
+  };
+  const queryAsync = (sql, timeoutMs = 30000) => new Promise((resolve, reject) => {
+    const child = openSession();
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`psql timed out: ${sql.slice(0, 80)}`)); }, timeoutMs);
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out.trim());
+      else reject(new Error(err.trim() || `psql exited ${code}`));
+    });
+    child.stdin.end(sql);
+  });
+  const waitForOutput = (child, marker, label) => new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), 15000);
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+      if (out.includes(marker)) { clearTimeout(timer); resolve(); }
+    });
+    child.once('error', (error) => { clearTimeout(timer); reject(error); });
+  });
+  // Barrier: the coordinator holds an exclusive advisory lock, each racing
+  // session queues for the shared lock, and the coordinator releases only once
+  // pg_locks shows every party queued, so the claims start together.
+  let barrierKey = 7000;
+  async function holdBarrier() {
+    const key = (barrierKey += 1);
+    const coordinator = openSession();
+    const held = waitForOutput(coordinator, 'BARRIER_HELD', 'barrier lock');
+    coordinator.stdin.write(`select pg_advisory_lock(${key});\n\\echo BARRIER_HELD\n`);
+    await held;
+    return {
+      key,
+      gate: `set statement_timeout = '30s';\nselect pg_advisory_lock_shared(${key});\n`,
+      async releaseWhenQueued(parties) {
+        const deadline = Date.now() + 30000;
+        while (Number(await queryAsync(`select count(*) from pg_locks where locktype='advisory'
+          and objid=${key} and objsubid=1 and not granted`)) < parties) {
+          if (Date.now() > deadline) throw new Error(`fewer than ${parties} sessions reached the barrier`);
+        }
+        coordinator.stdin.end(`select pg_advisory_unlock(${key});\n\\q\n`);
+      },
+      close() { if (coordinator.exitCode === null) coordinator.kill(); },
+    };
+  }
+  async function holdGroupLock(group) {
+    const locker = openSession();
+    const acquired = waitForOutput(locker, 'LOCK_ACQUIRED', 'group lock');
+    locker.stdin.write(`begin; select id from telegram_groups where id='${group}' for update;\n\\echo LOCK_ACQUIRED\n`);
+    await acquired;
+    return async () => { locker.stdin.end('rollback;\n\\q\n'); await locker.closed; };
+  }
+
+  docker('createdb', '-U', 'postgres', database);
+  try {
+    query(`
+      do $$ begin
+        if not exists (select from pg_roles where rolname='anon') then create role anon; end if;
+        if not exists (select from pg_roles where rolname='authenticated') then create role authenticated; end if;
+        if not exists (select from pg_roles where rolname='service_role') then create role service_role; end if;
+      end $$;
+      create schema auth;
+      create table auth.users(id uuid primary key);
+      create function auth.uid() returns uuid language sql as $$select null::uuid$$;
+    `);
+    const directory = join(__dirname, '..', 'supabase', 'migrations');
+    for (const file of readdirSync(directory).filter((name) => name.endsWith('.sql')).sort()) {
+      query(readFileSync(join(directory, file), 'utf8'));
+    }
+
+    let nextChatId = -1001;
+    function newGroup() {
+      const group = randomUUID();
+      const schedule = randomUUID();
+      query(`
+        insert into telegram_groups(id,telegram_chat_id,group_name,service,bot_id)
+          values ('${group}',${nextChatId--},'Fixture group','PSA','PSA');
+        insert into weekly_poll_schedules(id,telegram_group_id,poll_release_day_of_week,
+          poll_release_time,confirmation_day_of_week,confirmation_time)
+          values ('${schedule}','${group}',3,'17:00',5,'18:00');
+      `);
+      return { group, schedule };
+    }
+    function seedBatch(owner, startDate = '2026-11-30', tags = [], custom = false) {
+      const batch = [];
+      const statements = [];
+      for (let day = 0; day < 7; day += 1) {
+        const row = { event: randomUUID(), poll: randomUUID(), confirmation: randomUUID() };
+        batch.push(row);
+        statements.push(`
+          insert into events(id,telegram_group_id,title,event_date,operational_tags)
+            values ('${row.event}','${owner.group}','Fixture event',date '${startDate}'+${day},
+              array[${tags.map((tag) => `'${tag}'`).join(',')}]::text[]);
+          insert into event_shifts(event_id,label,start_time,end_time,capacity,display_order)
+            values ('${row.event}','0730-1230','07:30','12:30',6,0);
+          insert into scheduled_polls(id,event_id,telegram_group_id,weekly_schedule_id,
+            is_custom,poll_title,poll_question,poll_options,status,telegram_poll_id,resolved_release_at)
+            values ('${row.poll}','${row.event}','${owner.group}','${owner.schedule}',
+              ${custom},'Fixture','Fixture poll','["0730-1230","1230-1630"]','sent',
+              'poll-${row.poll}',now()-interval '2 days');
+          insert into confirmation_messages(id,event_id,telegram_group_id,scheduled_poll_id,
+            resolved_send_at,confirmation_send_type,status)
+            values ('${row.confirmation}','${row.event}','${owner.group}','${row.poll}',
+              now()-interval '1 day','weekly_summary','sent');
+        `);
+      }
+      query(statements.join('\n'));
+      return batch;
+    }
+    const owner = newGroup();
+    const batch = seedBatch(owner);
+    seedBatch(owner, '2026-12-07');
+    seedBatch(owner, '2026-11-30', ['template-testing:another-test']);
+    seedBatch(owner, '2026-11-30', ['rehearsal:another-rehearsal']);
+    seedBatch(newGroup());
+    // A group may hold one weekly template per event category, so a second
+    // template can share both the group and the event week.
+    const secondTemplate = { group: owner.group, schedule: randomUUID() };
+    query(`insert into weekly_poll_schedules(id,telegram_group_id,event_category,poll_release_day_of_week,
+      poll_release_time,confirmation_day_of_week,confirmation_time)
+      values ('${secondTemplate.schedule}','${owner.group}','second-template',3,'17:00',5,'18:00');`);
+    const otherTemplate = seedBatch(secondTemplate);
+    const custom = seedBatch(owner, '2026-11-30', [], true);
+    const confirmationIds = batch.map((row) => row.confirmation);
+    const expectedIds = [...confirmationIds].sort();
+    const batchIds = () => rows(`select id from weekly_confirmation_batch('${batch[0].confirmation}')`)
+      .map((row) => row.id).sort();
+    let repositorySql;
+    const repository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
+      repositorySql = parts.reduce((text, part, index) => text + (index ?
+        `'${String(values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
+      return Promise.resolve([]);
+    } });
+    // Runs the real repository read path against the disposable database.
+    const executingRepository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
+      const text = parts.reduce((sqlText, part, index) => sqlText + (index ?
+        `'${String(values[index - 1]).replaceAll("'", "''")}'` : '') + part, '');
+      if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
+      assert.match(text, /^\s*(select|with)\b/i, 'poll details must only read');
+      return Promise.resolve(rows(text));
+    } });
+
+    await t.test('batch context excludes other tenants, weeks, tests, and custom polls', () => {
+      assert.deepEqual(batchIds(), expectedIds);
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch('${custom[0].confirmation}')`)
+        .map((row) => row.id), [custom[0].confirmation]);
+    });
+
+    await t.test('batch context excludes another weekly template in the same group and week', () => {
+      assert.deepEqual(batchIds(), expectedIds);
+      assert.deepEqual(rows(`select id from weekly_confirmation_batch('${otherTemplate[0].confirmation}')`)
+        .map((row) => row.id).sort(), otherTemplate.map((row) => row.confirmation).sort());
+    });
+
+    await t.test('limit of one seed still claims all seven due days', () => {
+      query(`update confirmation_messages set status='scheduled' where id=any(${idsSql(confirmationIds)});`);
+      const claimed = rows('select id from claim_due_confirmations(1)');
+      assert.deepEqual(claimed.map((row) => row.id).sort(), expectedIds);
+      assert.equal(query('select count(*) from claim_due_confirmations(1)'), '0');
+    });
+
+    await t.test('a concurrent worker skips a locked group instead of claiming separate days', async () => {
+      query(`update confirmation_messages set status='scheduled',claimed_at=null,claim_token=null
+        where id=any(${idsSql(confirmationIds)});`);
+      const locker = spawn('docker', ['exec', '-i', container, 'psql', '-U', 'postgres',
+        '-d', database, '--no-psqlrc', '--quiet', '--tuples-only', '--no-align',
+        '--set', 'ON_ERROR_STOP=1'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const closed = new Promise((resolve, reject) => {
+        locker.once('error', reject);
+        locker.once('close', (code) => code === 0 ? resolve() : reject(new Error(`Lock session exited ${code}`)));
+      });
+      const locked = new Promise((resolve, reject) => {
+        let output = '';
+        locker.once('error', reject);
+        locker.stdout.on('data', (chunk) => {
+          output += chunk;
+          if (output.includes('LOCK_ACQUIRED')) resolve();
+        });
+        locker.stderr.on('data', (chunk) => reject(new Error(String(chunk))));
+      });
+      locker.stdin.write(`begin; select id from telegram_groups where id='${owner.group}' for update;\n\\echo LOCK_ACQUIRED\n`);
+      try {
+        await locked;
+        assert.equal(query("set statement_timeout='2s'; select count(*) from claim_due_confirmations(1)"), '0');
+      } finally {
+        locker.stdin.end('rollback;\n\\q\n');
+        await closed;
+      }
+      assert.deepEqual(rows('select id from claim_due_confirmations(1)').map((row) => row.id).sort(), expectedIds);
+    });
+
+    await t.test('manual repository claims and reads the entire week, with no single-row fallback', async () => {
+      query(`update confirmation_messages set status='scheduled',claimed_at=null,claim_token=null
+        where id=any(${idsSql(confirmationIds)});`);
+      await repository.claimSpecificConfirmation(batch[0].poll);
+      assert.equal(query(repositorySql), '');
+      await repository.claimSpecificConfirmationBatch(batch[0].poll);
+      const claimedIds = query(repositorySql).split('\n').filter(Boolean).map((line) => line.split('|')[0]);
+      assert.deepEqual(claimedIds.sort(), expectedIds);
+      await repository.getWeeklyConfirmationBatch(batch[0].confirmation);
+      const context = rows(repositorySql);
+      assert.deepEqual(context.map((row) => row.id).sort(), expectedIds);
+      assert.ok(context.every((row) => row.service === 'PSA' && String(row.telegram_chat_id) === '-1001'));
+    });
+
+    await t.test('late votes on different days rearm every date without changing original times', () => {
+      query(`update confirmation_messages set status='sent',telegram_message_id=99,
+        claimed_at=null,claim_token=null where id=any(${idsSql(confirmationIds)});`);
+      const before = rows(`select id,resolved_send_at from confirmation_messages
+        where id=any(${idsSql(confirmationIds)}) order by id`);
+      for (let day = 0; day < 2; day += 1) {
+        assert.equal(query(`select apply_poll_response(${day + 1},'poll-${batch[day].poll}',
+          42,'fixture_user','Fixture',null,'Fixture',array[0],'{}','PSA')`), 't');
+        assert.equal(query(`select count(*) from confirmation_messages
+          where id=any(${idsSql(confirmationIds)}) and status='scheduled'`), '7');
+        assert.deepEqual(rows(`select id,resolved_send_at from confirmation_messages
+          where id=any(${idsSql(confirmationIds)}) order by id`), before);
+        query(`update confirmation_messages set status='updated' where id=any(${idsSql(confirmationIds)});`);
+      }
+    });
+
+    await t.test('a late vote never rearms other weeks, tenants, templates, tests, or custom polls', () => {
+      const others = () => rows(`select id,status,resolved_send_at from confirmation_messages
+        where not (id=any(${idsSql(confirmationIds)})) order by id`);
+      const before = others();
+      assert.equal(before.length, 42, 'fixture should hold six non-target weekly batches');
+      assert.ok(before.every((row) => row.status === 'sent'));
+      assert.equal(query(`select apply_poll_response(3,'poll-${batch[3].poll}',
+        43,'other_user','Other',null,'Other',array[0],'{}','PSA')`), 't');
+      assert.equal(query(`select count(*) from confirmation_messages
+        where id=any(${idsSql(confirmationIds)}) and status='scheduled'`), '7');
+      assert.deepEqual(others(), before);
+      // Restore the state the following retry scenario expects.
+      query(`update confirmation_messages set status='updated' where id=any(${idsSql(confirmationIds)});`);
+    });
+
+    await t.test('historically split timestamps and a single failed retry retain full context', () => {
+      query(`update confirmation_messages set resolved_send_at=resolved_send_at+
+        (extract(day from e.event_date)::integer * interval '1 microsecond')
+        from events e where e.id=confirmation_messages.event_id
+          and confirmation_messages.id=any(${idsSql(confirmationIds)});
+        update confirmation_messages set status='failed' where id='${batch[6].confirmation}';`);
+      assert.deepEqual(batchIds(), expectedIds);
+      assert.deepEqual(rows('select id from claim_due_confirmations(1)').map((row) => row.id),
+        [batch[6].confirmation]);
+      assert.deepEqual(batchIds(), expectedIds);
+    });
+
+    await t.test('unsent or cancelled polls never become confirmation context', () => {
+      query(`update scheduled_polls set status='failed',telegram_poll_id=null
+        where id='${batch[0].poll}';
+        update scheduled_polls set status='cancelled' where id='${batch[1].poll}';`);
+      assert.deepEqual(batchIds(), batch.slice(2).map((row) => row.confirmation).sort());
+    });
+
+    await t.test('poll-user upserts retain last-known handles and names omitted by later updates', () => {
+      const user = () => rows(`select telegram_username,first_name,last_name,display_name
+        from telegram_users where telegram_user_id=777`)[0];
+      const quoted = (value) => (value === null ? 'null' : `'${value}'`);
+      const vote = (updateId, username, lastName, displayName) => assert.equal(query(
+        `select apply_poll_response(${updateId},'poll-${batch[4].poll}',777,${quoted(username)},
+          'Keep',${quoted(lastName)},'${displayName}',array[0],'{}','PSA')`), 't');
+      vote(2001, 'keep_me', 'Member', 'Keep Member');
+      // Telegram omits username and last_name when a user has none set.
+      vote(2002, null, null, 'Keep');
+      assert.deepEqual(user(), {
+        telegram_username: 'keep_me', first_name: 'Keep', last_name: 'Member', display_name: 'Keep',
+      });
+      // Retention must not freeze a handle the user later changes.
+      vote(2003, 'renamed_member', null, 'Keep');
+      assert.equal(user().telegram_username, 'renamed_member');
+      assert.equal(user().last_name, 'Member');
+    });
+
+    await t.test('poll details list current selections while response history keeps withdrawals', async () => {
+      for (const [updateId, userId, options] of [
+        [3001, 501, 'array[0]'], [3002, 501, `'{}'::integer[]`], [3003, 502, 'array[0]'],
+      ]) {
+        assert.equal(query(`select apply_poll_response(${updateId},'poll-${batch[5].poll}',${userId},
+          'member_${userId}','Member',null,'Member ${userId}',${options},'{}','PSA')`), 't');
+      }
+      const details = await executingRepository.getScheduledPollDetails(batch[5].poll);
+      assert.deepEqual(details.participants.map((row) => row.telegram_user_id), ['502']);
+      assert.deepEqual(details.responses.map((row) => row.telegram_user_id), ['501', '501', '502']);
+    });
+
+    // ---- Genuinely concurrent workers ---------------------------------------
+    // These race independent sessions and prove claim ownership. They do not
+    // prove exactly-once delivery across a crash after Telegram accepts a
+    // message but before complete_confirmation_send commits: once the claim
+    // expires, that week can be sent again.
+    const raceA = newGroup();
+    const raceA2 = { group: raceA.group, schedule: randomUUID() };
+    query(`insert into weekly_poll_schedules(id,telegram_group_id,event_category,poll_release_day_of_week,
+      poll_release_time,confirmation_day_of_week,confirmation_time)
+      values ('${raceA2.schedule}','${raceA.group}','race-second',3,'17:00',5,'18:00');`);
+    const raceBatches = {
+      a_week1: seedBatch(raceA, '2026-11-30'),
+      a_week2: seedBatch(raceA, '2026-12-07'),
+      a_testing: seedBatch(raceA, '2026-11-30', ['template-testing:race']),
+      a_rehearsal: seedBatch(raceA, '2026-11-30', ['rehearsal:race']),
+      a_template2: seedBatch(raceA2, '2026-11-30'),
+      b_week1: seedBatch(newGroup(), '2026-11-30'),
+      c_week1: seedBatch(newGroup(), '2026-11-30'),
+    };
+    const batchOf = new Map();
+    for (const [name, members] of Object.entries(raceBatches)) {
+      for (const row of members) batchOf.set(row.confirmation, name);
+    }
+    const raceIds = [...batchOf.keys()];
+    // Make exactly `ids` due: differing per-day and per-round retry times, and
+    // each Sunday a failed retry with a later due time. Everything else is idle.
+    function armDue(ids, seed) {
+      query(`update confirmation_messages set status='sent',claim_token=null,claimed_at=null
+          where not (id=any(${idsSql(ids)}));
+        update confirmation_messages cm set
+          status=case when extract(isodow from e.event_date)=7 then 'failed' else 'scheduled' end,
+          claim_token=null, claimed_at=null, telegram_message_id=null,
+          resolved_send_at=now()-interval '1 day'
+            + extract(day from e.event_date)::integer * interval '1 microsecond'
+            + ((${seed} * 7919 + abs(hashtext(cm.id::text)) % 1000) * interval '1 millisecond')
+            + case when extract(isodow from e.event_date)=7 then interval '2 hours' else interval '0' end
+        from events e where e.id=cm.event_id and cm.id=any(${idsSql(ids)});`);
+    }
+    async function raceClaims(workers, attempts) {
+      const barrier = await holdBarrier();
+      try {
+        const results = Array.from({ length: workers }, (_, worker) => queryAsync(barrier.gate +
+          Array.from({ length: attempts }, (__, call) =>
+            `select '${call + 1}|' || id from claim_due_confirmations(1);`).join('\n'), 60000)
+          .then((output) => output.split('\n').filter((line) => /^\d+\|/.test(line)).map((line) => {
+            const [call, id] = line.split('|');
+            return { worker, call: Number(call), id };
+          })));
+        for (const result of results) result.catch(() => {});
+        await barrier.releaseWhenQueued(workers);
+        return (await Promise.all(results)).flat();
+      } finally {
+        barrier.close();
+      }
+    }
+    function drain() {
+      const drained = [];
+      for (let call = 1; call <= 20; call += 1) {
+        const ids = rows('select id from claim_due_confirmations(1)').map((row) => row.id);
+        if (!ids.length) break;
+        drained.push(...ids.map((id) => ({ worker: 'drain', call, id })));
+      }
+      return drained;
+    }
+    // Each claim statement must own exactly one whole batch, and each batch
+    // exactly one statement: no sharing, no subsets, no mixed contexts.
+    function batchOwners(claims, label) {
+      const ids = claims.map((claim) => claim.id);
+      assert.equal(new Set(ids).size, ids.length, `${label}: a confirmation was claimed twice`);
+      const statements = new Map();
+      for (const claim of claims) {
+        const key = `${claim.worker}#${claim.call}`;
+        if (!statements.has(key)) statements.set(key, []);
+        statements.get(key).push(claim.id);
+      }
+      const owners = new Map();
+      for (const [key, claimed] of statements) {
+        const names = new Set(claimed.map((id) => batchOf.get(id)));
+        assert.equal(names.size, 1, `${label}: ${key} mixed contexts ${[...names]}`);
+        const [name] = names;
+        assert.deepEqual([...claimed].sort(), raceBatches[name].map((row) => row.confirmation).sort(),
+          `${label}: ${key} claimed only part of ${name}`);
+        assert.ok(!owners.has(name), `${label}: ${name} owned by ${owners.get(name)} and ${key}`);
+        owners.set(name, key);
+      }
+      return owners;
+    }
+
+    await t.test('simultaneous workers never split, share, or duplicate a seven-day batch', { timeout: 600000 }, async (st) => {
+      const ROUNDS = 15;
+      const WORKERS = 6;
+      let contendedFirstCalls = 0;
+      let multiGroupFirstCalls = 0;
+      let concurrentClaims = 0;
+      for (let round = 1; round <= ROUNDS; round += 1) {
+        armDue(raceIds, round);
+        const raced = await raceClaims(WORKERS, 6);
+        concurrentClaims += raced.length;
+        const first = raced.filter((claim) => claim.call === 1);
+        contendedFirstCalls += WORKERS - new Set(first.map((claim) => claim.worker)).size;
+        if (new Set(first.map((claim) => batchOf.get(claim.id)[0])).size >= 2) multiGroupFirstCalls += 1;
+        const all = [...raced, ...drain()];
+        const owners = batchOwners(all, `round ${round}`);
+        assert.equal(owners.size, Object.keys(raceBatches).length, `round ${round}: every batch claimed once`);
+        assert.equal(all.length, raceIds.length);
+        // Independent of worker output: each batch carries one claim timestamp.
+        const state = rows(`select id,status,claimed_at from confirmation_messages where id=any(${idsSql(raceIds)})`);
+        assert.ok(state.every((row) => row.status === 'sending'), `round ${round}: unclaimed rows remain`);
+        for (const name of Object.keys(raceBatches)) {
+          const stamps = new Set(state.filter((row) => batchOf.get(row.id) === name).map((row) => row.claimed_at));
+          assert.equal(stamps.size, 1, `round ${round}: ${name} was claimed by more than one statement`);
+        }
+      }
+      // A serialised run would let every worker's first call claim a batch.
+      assert.ok(contendedFirstCalls > 0, 'workers never overlapped; the race was not exercised');
+      st.diagnostic(`rounds=${ROUNDS} workers=${WORKERS} concurrentClaims=${concurrentClaims}/${ROUNDS * raceIds.length} ` +
+        `contendedFirstCalls=${contendedFirstCalls} roundsWithMultiGroupFirstCalls=${multiGroupFirstCalls}`);
+    });
+
+    await t.test('other groups progress while one group is locked by another worker', { timeout: 120000 }, async () => {
+      armDue(raceIds, 99);
+      const release = await holdGroupLock(raceA.group);
+      let owners;
+      try {
+        owners = batchOwners(await raceClaims(4, 4), 'group A held');
+      } finally {
+        await release();
+      }
+      assert.deepEqual([...owners.keys()].sort(), ['b_week1', 'c_week1']);
+      const after = batchOwners(drain(), 'after release');
+      assert.deepEqual([...after.keys()].sort(),
+        ['a_rehearsal', 'a_template2', 'a_testing', 'a_week1', 'a_week2']);
+    });
+
+    await t.test('concurrent scheduler runs deliver one complete week exactly once', { timeout: 300000 }, async () => {
+      const week = seedBatch(newGroup(), '2026-11-30');
+      const weekIds = week.map((row) => row.confirmation);
+      const literal = (value) => (value === null || value === undefined ? 'null'
+        : ['number', 'bigint', 'boolean'].includes(typeof value) ? String(value)
+          : `'${String(value instanceof Date ? value.toISOString() : value).replaceAll("'", "''")}'`);
+      let gate = '';
+      // The real repository SQL, executed through independent psql sessions.
+      // Claim statements wait at the database barrier so both runs collide.
+      const repository = createPostgresDb({ readOnly: true, sql(parts, ...values) {
+        const text = parts.reduce((sqlText, part, index) => sqlText + (index ? literal(values[index - 1]) : '') + part, '');
+        if (/^\s*set\b/i.test(text)) return Promise.resolve([]);
+        const prefix = /claim_due_confirmations/.test(text) ? gate : '';
+        // json_agg separates elements with newlines; the gate only adds blank
+        // lines, which queryAsync trims, so parse the whole output.
+        return queryAsync(`${prefix}select coalesce(json_agg(r), '[]'::json) from (${text}) r;`, 60000)
+          .then((output) => JSON.parse(output));
+      } });
+      const db = {
+        claimDueConfirmations: repository.claimDueConfirmations,
+        getWeeklyConfirmationBatch: repository.getWeeklyConfirmationBatch,
+        getAllocation: repository.getAllocation,
+        completeConfirmationSend: repository.completeConfirmationSend,
+        failConfirmationSend: repository.failConfirmationSend,
+      };
+      const headings = ['Mon 30 Nov', 'Tue 1 Dec', 'Wed 2 Dec', 'Thu 3 Dec', 'Fri 4 Dec', 'Sat 5 Dec', 'Sun 6 Dec'];
+      for (let round = 1; round <= 6; round += 1) {
+        armDue(weekIds, round);
+        const sent = [];
+        const edited = [];
+        const failed = [];
+        const telegram = {
+          async sendMessage(service, chatId, html) { sent.push(html); return { message_id: 8000 + round }; },
+          async editMessage(...args) { edited.push(args); },
+        };
+        const barrier = await holdBarrier();
+        gate = barrier.gate;
+        let results;
+        try {
+          const runs = Promise.all([1, 2].map(() => runScheduledConfirmations({
+            ...db,
+            async failConfirmationSend(...args) { failed.push(args); return db.failConfirmationSend(...args); },
+          }, telegram, 1)));
+          runs.catch(() => {});
+          await barrier.releaseWhenQueued(2);
+          results = await runs;
+        } finally {
+          gate = '';
+          barrier.close();
+        }
+        assert.deepEqual(failed, [], `round ${round}: no confirmation failed`);
+        assert.equal(sent.length, 1, `round ${round}: exactly one Telegram delivery`);
+        assert.equal(edited.length, 0);
+        assert.ok(results.some((completed) => completed.length === 0), `round ${round}: one run owned the week`);
+        assert.deepEqual(results.flat().sort(), [...weekIds].sort());
+        let previous = -1;
+        for (const heading of headings) {
+          const position = sent[0].indexOf(`<b>${heading}</b>`);
+          assert.ok(position > previous, `round ${round}: ${heading} missing or out of order`);
+          assert.equal(sent[0].indexOf(`<b>${heading}</b>`, position + 1), -1);
+          previous = position;
+        }
+        assert.equal(sent[0].match(/No confirmed slots/g).length, 7);
+        const state = rows(`select status,telegram_message_id from confirmation_messages where id=any(${idsSql(weekIds)})`);
+        assert.ok(state.every((row) => row.status === 'sent' && Number(row.telegram_message_id) === 8000 + round),
+          `round ${round}: every day completed against the single delivered message`);
+      }
+    });
+  } finally {
+    for (const session of sessions) session.kill();
+    docker('dropdb', '-U', 'postgres', '--force', database);
+  }
+});

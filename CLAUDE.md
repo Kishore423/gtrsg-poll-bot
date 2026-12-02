@@ -428,15 +428,114 @@ The app currently ships BOTH, selected at runtime:
 - Manual human steps: create the BotFather bots (done — tokens provided),
   provision Supabase, set env vars, deploy on Vercel, add each bot to its group.
 - After every code change, review `CLAUDE.md` and `AGENTS.md` and update both.
-- **Git and CI/CD:** feature/fix branches start from and open pull requests into
-  `dev`; only `dev` may open a pull request into protected `main`. GitHub Actions
-  gates both branches with branch-policy validation, JavaScript syntax checks,
-  unit tests with coverage thresholds, dependency auditing,
-  and CodeQL. Dependabot targets `dev`. Vercel Git integration treats `main` as
-  the production branch and automatically deploys each protected merge; other
-  branches remain preview deployments.
+  Weekly-summary confirmations are one shared Telegram message: a vote change
+  after sending re-arms the full `(group, weekly template, Monday-Sunday event
+  week, testing context)` batch. Refreshes and retries retain original due times;
+  those timestamps are not batch identifiers. `weekly_confirmation_batch`
+  resolves every posted, non-cancelled poll day, independently of claim limits or
+  differing retry timestamps. Due claims expand to the full due batch under a
+  group lock. Keep that lock on the `telegram_groups` row: locking the seed
+  confirmation row instead deadlocks concurrent workers expanding the same week,
+  and dropping the claim step's status/expiry re-check lets an overlapping
+  worker claim a week twice. The scheduler rebuilds all event dates from current allocations,
+  including **No confirmed slots** for empty days, and edits the shared message
+  while completing only its owned claims. Custom polls stay separate. Never
+  refresh only the single event row that received the vote. Poll-user upserts
+  also retain last-known non-null Telegram handles and names when later updates
+  omit those optional fields.
+### Git and CI/CD
+
+Feature branches enter `dev` through a pull request. The required checks are
+**Static checks**, **Unit tests and coverage**, **Integration tests**,
+**Dependency audit**, **Dependency review**, **Secret scan**, **CodeQL analysis**,
+and the Vercel preview check **Vercel**. `dev` requires an up-to-date PR with
+zero approving reviews and linear history. When opening a PR from `Kishore`,
+`Natalie` or another feature branch, select **Enable auto-merge** and **Squash
+and merge**, or run `gh pr merge <number> --auto --squash`. GitHub merges
+as soon as the required checks pass and other branch rules are satisfied.
+A PR that is already green can merge immediately. Dependabot targets `dev`.
+
+Every push to `dev` starts `.github/workflows/release.yml`: **E2E tests** use
+the seeded, in-memory preview with a fake Telegram client. Only after they pass
+can **Promote to production** enter the GitHub `production` environment. The
+environment lists Kishore423 and natalielim2911 as required reviewers, allows
+self-review, and permits deployment only from `dev`. GitHub requires approval
+from either listed reviewer, not both. Pending production jobs share a
+non-cancelling concurrency group: a running job continues while a newer pending
+job replaces an older pending job. A guard after approval refuses stale `dev`
+SHAs, because the first job waiting for approval may still hold the running
+concurrency slot. Merge feature PRs into `dev` by squash or rebase: the guard
+rejects merge commits before fast-forwarding `main` to preserve linear history.
+
+For a release, open a PR from this repository's `dev` to `main` using the
+compare link in the E2E job summary. To have GitHub Actions open or reuse
+the PR after E2E passes, enable **Allow GitHub Actions to create and approve
+pull requests** and set the repository variable `ACTIONS_OPEN_RELEASE_PR=true`.
+Only the job that opens the PR gets write access to pull requests. That job
+never submits a review. Either listed human can approve a PR opened by Actions,
+including someone whose feature commits are in the release.
+Submit an **Approve** review before approving the production job.
+The PR needs a current approval from Kishore423 or natalielim2911 for the
+commit that passed E2E. GitHub lets authors comment on their own PRs and
+requires another account to submit the formal approval. A new `dev` commit
+needs a fresh approval. The job checks the PR before the build, again before
+Vercel promotion, and immediately before the deploy key advances `main`.
+If the environment was approved too early, approve the PR first, then rerun
+the failed job and review its deployment request.
+
+After approval, the job verifies `dev` can fast-forward `main`, pulls the Vercel
+production environment, builds, stages a production deployment without assigning
+the live domain, and runs read-only smoke tests. It then promotes that build,
+fast-forwards `main` using the release deploy key, creates an annotated
+`release-YYYY-MM-DD-N` tag, and smoke-tests the live domain. Failure after
+promotion rolls the application back to the deployment that was live immediately
+before it; on the Hobby plan that is the only rollback target. Database
+migrations are not rolled back and must stay backward-compatible. A rollback
+after the Git push leaves `main` ahead of production and requires a separate
+repair. `vercel.json` disables Vercel's automatic deployment from `main`;
+feature and `dev` previews remain enabled.
+
+Repository rulesets lock updates/deletions/force pushes to `main` and creation,
+updates, or deletion of `release-*` tags. Only deploy keys bypass these locks;
+admins cannot update them directly. Break glass: an admin temporarily disables
+the ruleset in GitHub Settings, repairs the release, and re-enables the ruleset.
+
+Local verification: `npm run check`, `npm test`, and `npm run test:coverage`
+(`WEEKLY_CONFIRMATION_TEST_CONTAINER` unset); run `npm run test:integration`
+against a disposable network-isolated PostgreSQL container, `npm run test:e2e`
+against the seeded local preview, and `npm run test:smoke` with `E2E_BASE_URL`
+pointing to an approved deployment. Smoke requests are GET-only and never log
+in. The repository owner must add `VERCEL_TOKEN` to the `production`
+environment, create a Vercel Protection Bypass for Automation secret and add
+`VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, and watch the
+first production run after the release PR and environment have been approved.
  
 ## Deployment (Vercel + Supabase) — current runbook
+
+### Deno Deploy migration (in progress)
+
+The repository is intentionally **dual-deployable** while the production move is
+validated: Vercel remains the live deployment until the Deno cutover succeeds.
+`deno.json` defines a Deno Deploy dynamic runtime using `src/denoServer.js`;
+that launcher starts the same Express app factory as Vercel and local Node, so
+all `/api/*`, Telegram webhook, cron, and static-dashboard routes remain
+unchanged. `npm run start:deno` is a local Node smoke-test convenience; use
+`deno run --allow-all src/denoServer.js --port 8000` to exercise the actual
+Deno runtime. Do not move the production domain, Telegram webhooks, or Supabase
+Cron `APP_URL` until the Deno production revision is healthy with the existing
+secrets and Supabase session-pooler URL. Keep `vercel.json` during the staged
+migration for rollback.
+
+Local Deno verification: `deno test` runs the repository's `node:test` suites.
+Pass `--cached-only --no-remote --no-lock --node-modules-dir=manual` so a
+verification run never downloads or rewrites `node_modules` or `deno.lock`.
+Anything that loads Express needs a full `--allow-env`, because Express 4's
+`debug@2.6.9` enumerates `process.env` at load (and `depd` reads
+`NO_DEPRECATION`/`TRACE_DEPRECATION`); keep the environment itself
+credential-free instead of relying on name-scoped env grants. The launcher
+binds `0.0.0.0` as Deno Deploy requires, so a loopback-only
+`--allow-net=127.0.0.1:<port>` grant refuses the bind; a loopback-only local
+smoke test needs a test-side bind rewrite.
 
 UAT target: `https://gtrsg-poll-bhqx4qvy5-kishores-projects-ecc05d96.vercel.app`
 Prod target: `https://gtrsg-poll-bot.vercel.app`
@@ -528,7 +627,8 @@ live only in Vercel env + the local (gitignored) `.env`.
   The Home page has a managed status area outside the legacy workflow so
   Verify bot and test poll actions show visible feedback in production.
 - The Polls page **Details** action renders an in-page modal instead of a browser
-  alert, and all generated poll action buttons are explicit `type="button"` to
+  alert and shows only current selections while retaining withdrawn history for
+  auditing. All generated poll action buttons are explicit `type="button"` to
   avoid accidental form submission/reload behavior. The Polls page table is
   intentionally ordered by event date ascending (earliest first, latest last),
   both from `listScheduledPolls()` and in the frontend before rendering/filtering.
@@ -635,7 +735,22 @@ live only in Vercel env + the local (gitignored) `.env`.
 ## Commands
 
 - `npm install` — install deps (Node 24.x).
-- `npm test` — Node test suite (47 tests; no DB/bots needed).
+- `npm test` — Node test suite (no DB/bots needed; the PostgreSQL suite below is
+  skipped unless its container variable is set).
+- `npm run test:coverage` — run with `WEEKLY_CONFIRMATION_TEST_CONTAINER` unset,
+  matching CI; verify PostgreSQL separately against its disposable container.
+  Keep integration-only repository imports inside that suite's opt-in callback
+  so a skipped integration suite does not load the adapter into unit coverage.
+- `WEEKLY_CONFIRMATION_TEST_CONTAINER=<name> node --test test/weeklyConfirmationPostgres.test.js`
+  — opt-in real-PostgreSQL suite. Point it only at a disposable local container,
+  e.g. `docker run --pull never --network none --tmpfs /var/lib/postgresql/data
+  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine`. It applies every
+  migration to a fresh database through `docker exec` and drops it afterwards.
+  Besides batch, re-arm and isolation checks, it races independent sessions
+  behind an advisory-lock barrier so each weekly batch must be claimed whole by
+  one statement. It proves claim ownership, not exactly-once delivery across a
+  crash after Telegram accepts a message but before `complete_confirmation_send`
+  commits.
 - `DB_DRIVER=memory npm start` — local server, memory DB, legacy workflow on.
 - `npm run setup:local-readonly` then `npm run start:readonly` — local admin view
   of live Supabase data on `http://localhost:3001`. It loads the gitignored
