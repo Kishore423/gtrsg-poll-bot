@@ -1148,11 +1148,12 @@ function createRepository(sql, initPromise) {
             claimed_at=now(),updated_at=now()
           from batch_polls bp
           where cm.scheduled_poll_id=bp.id and cm.status in ('scheduled','failed')
+            and (cm.claimed_at is null or cm.claimed_at < now() - interval '10 minutes')
           returning cm.*
         )
         select c.id,c.event_id,c.scheduled_poll_id,coalesce(g.service,g.bot_ref::text,g.bot_id) as service,
           g.telegram_chat_id,c.telegram_message_id,c.header_text,c.footer_text,c.resolved_send_at,
-          c.show_waiting_list,c.show_empty_shifts,c.claim_token
+          c.show_waiting_list,c.show_empty_shifts,c.confirmation_send_type,c.claim_token
         from claimed c join telegram_groups g on g.id=c.telegram_group_id and g.enabled`;
     },
     async resetTemplateRehearsal(batchId) {
@@ -1246,7 +1247,10 @@ function createRepository(sql, initPromise) {
     async getWeeklyConfirmationBatch(id) {
       await initPromise;
       return sql`
-        select c.*, e.event_date::text, coalesce(g.bot_ref::text,g.bot_id) as service, g.telegram_chat_id
+        select c.*, e.event_date::text, coalesce(g.bot_ref::text,g.bot_id) as service, g.telegram_chat_id,
+          case when c.status='failed' and c.claimed_at + interval '10 minutes' > now()
+            then ceil(extract(epoch from c.claimed_at + interval '10 minutes' - now()))::double precision
+          end as edit_retry_after
         from public.weekly_confirmation_batch_v2(${id}::uuid) c
         join telegram_groups g on g.id=c.telegram_group_id and g.enabled
         join events e on e.id=c.event_id
@@ -1260,6 +1264,7 @@ function createRepository(sql, initPromise) {
             claimed_at=now(), updated_at=now()
           where cm.scheduled_poll_id=${pollId}::uuid
             and cm.status in ('scheduled','failed')
+            and (cm.claimed_at is null or cm.claimed_at < now() - interval '10 minutes')
             and cm.resolved_send_at <= now()
             and cm.confirmation_send_type<>'weekly_summary'
           returning cm.*
@@ -1282,6 +1287,7 @@ function createRepository(sql, initPromise) {
             and cm.status in ('scheduled','failed')
             and cm.resolved_send_at <= now()
             and cm.confirmation_send_type='weekly_summary'
+            and (cm.claimed_at is null or cm.claimed_at < now() - interval '10 minutes')
           limit 1
           for update of g skip locked
         ), candidates as (
@@ -1318,7 +1324,16 @@ function createRepository(sql, initPromise) {
         ${messageId},${text},${wasEdit}) as ok`;
       return row.ok;
     },
-    async failConfirmationSend(id, token, error) {
+    async failConfirmationSend(id, token, error, retryAfterSeconds) {
+      if (Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) {
+        // Every claim path becomes eligible ten minutes after claimed_at. Use
+        // that guard to defer this failed edit without moving the original due time.
+        await sql`update confirmation_messages set status='failed', retry_count=retry_count+1,
+          last_error=left(${error}, 1000), claim_token=null, updated_at=now(),
+          claimed_at=now() + ${retryAfterSeconds}::double precision * interval '1 second' - interval '10 minutes'
+          where id=${id}::uuid and claim_token=${token}::uuid and status='sending'`;
+        return;
+      }
       await sql`select fail_confirmation_send(${id}::uuid,${token}::uuid,${error})`;
     },
     async close() { await sql.end(); },

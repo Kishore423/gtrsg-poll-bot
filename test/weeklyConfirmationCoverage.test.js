@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runScheduledConfirmations } = require('../src/productionScheduler');
+const { createTelegramClient } = require('../src/telegram');
 
 function week(prefix, { start = '2026-11-30', service = 'bot-a', chatId = '-1001', messageId = null } = {}) {
   return Array.from({ length: 7 }, (_, index) => {
@@ -68,6 +69,17 @@ function fixture(batches, claims, { emptyEvents = [], sendError = null } = {}) {
   };
   return { db, telegram, completed, failed, sent, edited, loaded };
 }
+
+test('a newly due day respects the cooldown on its shared weekly message', async () => {
+  const batch = week('cooldown', { messageId: 77 });
+  batch[0].edit_retry_after = 39;
+  const sunday = claim(batch[6]);
+  const f = fixture([batch], [sunday]);
+  assert.deepEqual(await runScheduledConfirmations(f.db, f.telegram), []);
+  assert.deepEqual(f.edited, []);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.failed, [[sunday.id, sunday.claim_token, 'Weekly confirmation edit is rate limited', 39]]);
+});
 
 function claim(row, extra = {}) {
   return { ...row, claim_token: `token-${row.id}`, ...extra };
@@ -246,6 +258,116 @@ test('an unchanged per-event edit completes the claim using the existing message
   assert.deepEqual(f.sent, []);
   assert.deepEqual(f.completed, [[monday.id, monday.claim_token, 77, html, true]]);
   assert.deepEqual(f.failed, []);
+});
+
+// Exercise the scheduler and the real client's retry loop with a scripted transport.
+async function runEditScenario(editReplies, sendType = 'per_event_day') {
+  const batch = week('edit', { service: 'WHCL', chatId: '-1001', messageId: 77 });
+  const row = claim(batch[0], { confirmation_send_type: sendType });
+  const { db, completed, failed } = fixture([batch], [row]);
+  const edits = [];
+  const sends = [];
+  const editTimes = [];
+  let now = 0;
+  const telegram = createTelegramClient({
+    tokens: { WHCL: 'fixture' },
+    async sleepImpl(ms) { now += ms; },
+    async fetchImpl(url, { body }) {
+      const params = JSON.parse(body);
+      const method = new URL(url).pathname.split('/').pop();
+      if (method === 'sendMessage') {
+        sends.push(params);
+        return Response.json({ ok: true, result: { message_id: 88 } });
+      }
+      assert.equal(method, 'editMessageText');
+      const reply = editReplies[edits.length];
+      edits.push(params);
+      editTimes.push(now);
+      assert.ok(reply, 'unexpected extra edit attempt');
+      if (reply instanceof Error) throw reply;
+      return Response.json(reply, { status: reply.error_code || 200 });
+    },
+  });
+  const result = await runScheduledConfirmations(db, telegram);
+  assert.equal(edits[0].chat_id, '-1001');
+  assert.equal(edits[0].message_id, 77);
+  for (const retry of edits.slice(1)) assert.deepEqual(retry, edits[0]);
+  return { row, edits, editTimes, sends, result, completed, failed };
+}
+
+test('a rate-limited edit waits the full retry_after then updates the original message', async () => {
+  const f = await runEditScenario([
+    { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 7 } },
+    { ok: true, result: { message_id: 77 } },
+  ]);
+  assert.deepEqual(f.editTimes, [0, 7000]);
+  assert.deepEqual(f.result, [f.row.id]);
+  assert.deepEqual(f.completed, [[f.row.id, f.row.claim_token, 77, f.edits[0].text, true]]);
+  assert.deepEqual(f.sends, []);
+});
+
+test('an ambiguous weekly edit timeout can retry an already-applied edit without posting again', async () => {
+  const f = await runEditScenario([
+    new DOMException('The edit timed out', 'TimeoutError'),
+    { ok: false, error_code: 400, description: 'Bad Request: message is not modified' },
+  ], 'weekly_summary');
+  assert.equal(f.edits.length, 2);
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(f.result, [f.row.id]);
+  assert.deepEqual(f.completed, [[f.row.id, f.row.claim_token, 77, f.edits[0].text, true]]);
+});
+
+test('an edit still rate-limited after its retry budget defers the claim for the final retry_after', async () => {
+  // A long initial cooldown exits before sleeping. Three short cooldowns
+  // exhaust the attempt budget after only the first two waits.
+  for (const [cooldowns, times, sendType] of [
+    [[60], [0], 'per_event_day'],
+    [[2, 3, 7], [0, 2000, 5000], 'weekly_summary'],
+  ]) {
+    const replies = cooldowns.map((seconds) => ({
+      ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: seconds },
+    }));
+    const f = await runEditScenario(replies, sendType);
+    assert.deepEqual(f.editTimes, times);
+    assert.deepEqual(f.sends, []);
+    assert.deepEqual(f.completed, []);
+    assert.deepEqual(f.failed, [[
+      f.row.id, f.row.claim_token, 'Telegram editMessageText failed: 429 Too Many Requests', cooldowns.at(-1),
+    ]]);
+  }
+});
+
+test('timeouts exhaust the edit budget without replacing the original message', async () => {
+  const timeout = new DOMException('The edit timed out', 'TimeoutError');
+  const f = await runEditScenario([timeout, timeout, timeout]);
+  assert.equal(f.edits.length, 3);
+  assert.deepEqual(f.result, []);
+  assert.deepEqual(f.completed, []);
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(f.failed, [[f.row.id, f.row.claim_token, timeout.message]]);
+});
+
+test('Telegram reporting a missing original message permits exactly one replacement', async () => {
+  const f = await runEditScenario([
+    { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' },
+  ]);
+  assert.equal(f.edits.length, 1);
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].chat_id, f.row.telegram_chat_id);
+  assert.match(f.sends[0].text, /^<b>Updated confirmation<\/b>/);
+  assert.deepEqual(f.completed, [[f.row.id, f.row.claim_token, 88, f.edits[0].text, false]]);
+  assert.deepEqual(f.failed, []);
+});
+
+test('an unrelated Telegram 400 error fails the claim without sending a replacement', async () => {
+  const f = await runEditScenario([
+    { ok: false, error_code: 400, description: "Bad Request: can't parse entities" },
+  ]);
+  assert.equal(f.edits.length, 1);
+  assert.deepEqual(f.completed, []);
+  assert.deepEqual(f.sends, []);
+  assert.equal(f.failed.length, 1);
+  assert.match(f.failed[0][2], /can't parse entities/);
 });
 
 test('seven per-event polls each receive their own confirmation in date order, including an empty day', async () => {

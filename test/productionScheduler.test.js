@@ -350,7 +350,7 @@ test('confirmation edits the existing message', async () => {
   assert.equal(completed[0][4], true);
 });
 
-test('confirmation edit failure falls back to one update message', async () => {
+test('Telegram reporting the original message cannot be edited permits one replacement', async () => {
   const completed = [];
   const db = {
     async claimDueConfirmations() { return [{ id: 'm', event_id: 'e', claim_token: 'c', service: 'PRIMARY', telegram_chat_id: '-1', telegram_message_id: 8 }]; },
@@ -359,7 +359,15 @@ test('confirmation edit failure falls back to one update message', async () => {
     async failConfirmationSend() { throw new Error('unexpected failure'); },
   };
   let sent = 0;
-  const telegram = { async editMessage() { throw new Error('too old'); }, async sendMessage() { sent += 1; return { message_id: 9 }; } };
+  const telegram = {
+    async editMessage() {
+      const description = "Bad Request: message can't be edited";
+      throw Object.assign(new Error(`Telegram editMessageText failed: 400 ${description}`), {
+        telegramCode: 400, telegramDescription: description,
+      });
+    },
+    async sendMessage() { sent += 1; return { message_id: 9 }; },
+  };
   assert.deepEqual(await runScheduledConfirmations(db, telegram), ['m']);
   assert.equal(sent, 1);
   assert.equal(completed[0][2], 9);

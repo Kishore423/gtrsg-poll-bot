@@ -21,7 +21,64 @@ test('Telegram client does not retry permanent API errors', async () => {
     return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }),
       { headers: { 'Content-Type': 'application/json' } });
   } });
-  await assert.rejects(client.call('PRIMARY', 'sendPoll', {}), /400 bad request/);
+  await assert.rejects(client.call('PRIMARY', 'sendPoll', {}), {
+    telegramCode: 400, telegramDescription: 'bad request',
+    message: 'Telegram sendPoll failed: 400 bad request',
+  });
+  assert.equal(calls, 1);
+});
+
+test('each Telegram edit attempt receives a fresh timeout signal', async () => {
+  const signals = [];
+  const delays = [];
+  const client = createTelegramClient({
+    tokens: { PRIMARY: 'test-token' },
+    sleepImpl: async ms => { delays.push(ms); },
+    fetchImpl: async (_url, { signal }) => {
+      signals.push(signal);
+      if (signals.length === 1) throw new DOMException('Timed out', 'TimeoutError');
+      return Response.json({ ok: true, result: true });
+    },
+  });
+  assert.equal(await client.editMessage('PRIMARY', 1, 77, 'Confirmed'), true);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal instanceof AbortSignal));
+  assert.notEqual(signals[0], signals[1]);
+  assert.deepEqual(delays, [250]);
+});
+
+test('a Telegram edit honours a 15 second flood wait inline', async () => {
+  const delays = [];
+  let calls = 0;
+  const client = createTelegramClient({
+    tokens: { PRIMARY: 'test-token' },
+    sleepImpl: async ms => { delays.push(ms); },
+    fetchImpl: async () => ++calls === 1
+      ? Response.json({ ok: false, error_code: 429, parameters: { retry_after: 15 } }, { status: 429 })
+      : Response.json({ ok: true, result: true }),
+  });
+  assert.equal(await client.editMessage('PRIMARY', 1, 77, 'Confirmed'), true);
+  assert.deepEqual(delays, [15_000]);
+  assert.equal(calls, 2);
+});
+
+test('a Telegram edit defers a longer flood wait without sleeping or retrying early', async () => {
+  const retryAfter = 16;
+  let calls = 0;
+  const client = createTelegramClient({
+    tokens: { PRIMARY: 'test-token' },
+    sleepImpl: () => assert.fail('the scheduler handles a longer flood wait'),
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({
+        ok: false, error_code: 429, description: 'Too Many Requests',
+        parameters: { retry_after: retryAfter },
+      }, { status: 429 });
+    },
+  });
+  await assert.rejects(client.editMessage('PRIMARY', 1, 77, 'Confirmed'), {
+    telegramCode: 429, retryAfter,
+  });
   assert.equal(calls, 1);
 });
 

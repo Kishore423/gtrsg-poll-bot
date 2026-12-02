@@ -8,7 +8,7 @@
 const API_BASE = 'https://api.telegram.org';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fetch } = {}) {
+function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fetch, sleepImpl = sleep } = {}) {
   const tokenCache = new Map();
 
   async function tokenFor(botKey) {
@@ -25,6 +25,7 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
   }
 
   async function call(botKey, method, params, { maxAttempts = 3 } = {}) {
+    const isEdit = method === 'editMessageText';
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
@@ -33,11 +34,14 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params || {}),
+          signal: isEdit ? AbortSignal.timeout(10_000) : undefined,
         });
         const body = await res.json();
         if (body.ok) return body.result;
         const error = new Error(`Telegram ${method} failed: ${body.error_code} ${body.description}`);
         error.telegramCode = body.error_code;
+        error.telegramMethod = method;
+        error.telegramDescription = body.description;
         error.retryAfter = body.parameters?.retry_after;
         if (body.error_code < 500 && body.error_code !== 429) throw error;
         lastError = error;
@@ -46,8 +50,15 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
         if (error.telegramCode && error.telegramCode < 500 && error.telegramCode !== 429) throw error;
       }
       if (attempt < maxAttempts) {
-        const delay = lastError.retryAfter ? lastError.retryAfter * 1000 : 250 * (2 ** (attempt - 1));
-        await sleep(Math.min(delay, 5000));
+        let delay = 250 * (2 ** (attempt - 1));
+        if (lastError.retryAfter != null) {
+          delay = lastError.retryAfter * 1000;
+          // Return longer flood waits to the scheduler so it can defer the claim.
+          if (isEdit && (!Number.isSafeInteger(delay) || delay < 0 || delay > 15_000)) {
+            throw lastError;
+          }
+        }
+        await sleepImpl(isEdit ? delay : Math.min(delay, 5000));
       }
     }
     throw lastError;
