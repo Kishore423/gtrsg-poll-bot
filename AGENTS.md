@@ -349,8 +349,14 @@ SHAs, because the first job waiting for approval may still hold the running
 concurrency slot. Merge feature PRs into `dev` by squash or rebase: the guard
 rejects merge commits before fast-forwarding `main` to preserve linear history.
 
-For a release, review the open PR from this repository's `dev` to `main`
-and submit an **Approve** review before approving the production job.
+For a release, open a PR from this repository's `dev` to `main` using the
+compare link in the E2E job summary. To have GitHub Actions open or reuse
+the PR after E2E passes, enable **Allow GitHub Actions to create and approve
+pull requests** and set the repository variable `ACTIONS_OPEN_RELEASE_PR=true`.
+Only the job that opens the PR gets write access to pull requests. That job
+never submits a review. Either listed human can approve a PR opened by Actions,
+including someone whose feature commits are in the release.
+Submit an **Approve** review before approving the production job.
 The PR needs a current approval from Kishore423 or natalielim2911 for the
 commit that passed E2E. GitHub lets authors comment on their own PRs and
 requires another account to submit the formal approval. A new `dev` commit

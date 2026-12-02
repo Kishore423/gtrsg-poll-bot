@@ -29,10 +29,42 @@ jobs:
           echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           echo "E2E passed for \`$GITHUB_SHA\`. [Review dev → main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...dev) before approving the production deployment." >> "$GITHUB_STEP_SUMMARY"
 
+  open_release_pr:
+    name: Open release PR
+    needs: e2e
+    if: ${{ vars.ACTIONS_OPEN_RELEASE_PR == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
+    steps:
+      - name: Open or reuse the dev to main PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/pulls"
+          find_pr() {
+            gh api --method GET "$endpoint" -f state=open -f base=main \
+              -f "head=$GITHUB_REPOSITORY_OWNER:dev" --jq '.[0].html_url // empty'
+          }
+          url="$(find_pr)"
+          if [ -z "$url" ]; then
+            if ! url="$(gh api --method POST "$endpoint" -f head=dev -f base=main \
+                -f title='Release dev to production' \
+                -f body='Review the current dev commit for production. After PR approval, approve its Production deployment in Actions. The release workflow will fast-forward main.' \
+                --jq '.html_url')"; then
+              # Another passing run may have opened the same PR concurrently.
+              url="$(find_pr)"
+              test -n "$url"
+            fi
+          fi
+          echo "[Review the release PR]($url)" >> "$GITHUB_STEP_SUMMARY"
+
   promote:
     name: Promote to production
-    needs: e2e
-    if: ${{ needs.e2e.result == 'success' }}
+    needs: [e2e, open_release_pr]
+    if: ${{ !cancelled() && needs.e2e.result == 'success' && (needs.open_release_pr.result == 'success' || needs.open_release_pr.result == 'skipped') }}
     permissions:
       contents: read
       pull-requests: read
