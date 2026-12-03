@@ -1,4 +1,5 @@
 const postgres = require('postgres');
+const { isReleaseDatabaseReady } = require('./releaseReadiness');
 
 function createSql(connectionString = process.env.DATABASE_URL, options = {}) {
   if (!connectionString) throw new Error('DATABASE_URL is required for Supabase PostgreSQL.');
@@ -1336,6 +1337,7 @@ function createRepository(sql, initPromise) {
       }
       await sql`select fail_confirmation_send(${id}::uuid,${token}::uuid,${error})`;
     },
+    async isReleaseDatabaseReady() { return isReleaseDatabaseReady(sql); },
     async close() { await sql.end(); },
   };
 }

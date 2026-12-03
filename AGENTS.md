@@ -372,7 +372,11 @@ and disables administrator bypass. After approval, the deployment job checks
 the current `main` tip, downloads the artifact by ID, and verifies its SHA-256
 and embedded commit. It builds the extracted source with Vercel, stages the
 deployment, smoke-tests the staged URL, and rechecks the `main` tip before
-promoting. A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
+promoting. Staged and live smoke use a release-specific credential to check
+PostgreSQL access and execution rights for the four versioned functions used by
+webhook votes and weekly confirmations. Missing functions, grants, or database
+access fail smoke. This catalog check does not apply migrations or read poll data.
+A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
 tag. Promotion and recovery match Vercel's alias request type, target deployment
 ID, and request timestamp against the pre-promotion baseline. Before live smoke,
 the promotion must have succeeded and the live alias must point to the staged ID.
@@ -444,8 +448,11 @@ Local verification: `npm run check`, `npm test`, and `npm run test:coverage`
 (`WEEKLY_CONFIRMATION_TEST_CONTAINER` unset); run `npm run test:integration`
 against a disposable network-isolated PostgreSQL container, `npm run test:e2e`
 against the seeded local preview, and `npm run test:smoke` with `E2E_BASE_URL`
-pointing to an approved deployment. Smoke requests are GET-only and never log
-in. The repository owner must add `VERCEL_TOKEN` to the `production`
+pointing to an approved deployment. A manual `npm run test:smoke` also needs
+`RELEASE_READINESS_TOKEN` set to the same release-specific value injected into
+that deployment; otherwise its database readiness check fails. Smoke requests
+are GET-only and never log in. The repository owner must add `VERCEL_TOKEN` to
+the `production`
 environment, create a Vercel Protection Bypass for Automation secret and add
 `VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, and watch the
 first production run after the release PR and environment have been approved.

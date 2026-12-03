@@ -87,6 +87,7 @@ function buildAppFromEnv() {
     appUrl,
     telegramWebhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET,
     cronSecret: process.env.CRON_SECRET,
+    releaseReadinessToken: process.env.RELEASE_READINESS_TOKEN,
     clearPollsPassword: process.env.CLEAR_POLLS_PASSWORD,
     localReadOnly,
   };

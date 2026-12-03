@@ -45,6 +45,16 @@ test('unauthenticated identity and management GETs are rejected', async ({ reque
   }
 });
 
+test('this release can reach PostgreSQL and execute its required functions', async ({ request }) => {
+  const token = process.env.RELEASE_READINESS_TOKEN;
+  expect(Boolean(token), 'smoke requires the staged deployment credential').toBe(true);
+  const response = await request.get('/api/release-readiness', {
+    headers: { Authorization: `Bearer ${token}` },
+    maxRedirects: 0,
+  });
+  expect(response.status()).toBe(204);
+});
+
 test('unauthenticated scheduler GET is rejected before any work', async ({ request }) => {
   // src/server.js invokes cronGuard before repairDedicatedBotWebhookDrift or
   // any scheduler work. src/app.js requires CRON_SECRET when auth is enabled.

@@ -207,6 +207,8 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       displayName: 'Old staff', optionIds: [0], rawPayload: {},
     };
     assert.equal(query(`select to_regprocedure('${v3Signature}') is null`), 't');
+    assert.equal(await executingRepository.isReleaseDatabaseReady(), false,
+      'an older schema must fail the staged deployment check');
     await assert.rejects(() => executingRepository.applyScheduledPollResponse(historicalVote),
       /function public\.apply_poll_response_v3\([^)]*\) does not exist/,
       'the new app must refuse the earlier database even though v2 exists');
@@ -214,6 +216,8 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
       query(readFileSync(join(directory, file), 'utf8'));
     }
     assert.equal(query(`select to_regprocedure('${v3Signature}') is not null`), 't');
+    assert.equal(await executingRepository.isReleaseDatabaseReady(), true,
+      'the upgraded schema must pass using the app database role');
     for (const role of ['anon', 'authenticated']) {
       assert.equal(query(`select has_function_privilege('${role}','${v3Signature}','EXECUTE')`), 'f');
     }
