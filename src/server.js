@@ -262,6 +262,16 @@ function pollClearBinding(ids) {
   return crypto.createHash('sha256').update(ids.join(',')).digest('hex');
 }
 
+// Telegram answers getChatMember with 403 once a bot is kicked, and with
+// 400 "chat not found" when the bot is no longer a member (or never was) of
+// that chat. Both mean this bot cannot reach the group.
+function botNoLongerInChat(error) {
+  const code = Number(error?.telegramCode);
+  if (code === 403) return true;
+  const description = String(error?.telegramDescription || error?.message || '');
+  return code === 400 && /chat not found/i.test(description);
+}
+
 function resolveTelegramGroupService(group, fallback = 'PRIMARY') {
   if (ROUTED_SERVICES.includes(group?.service)) return group.service;
   if (ROUTED_SERVICES.includes(group?.bot_id)) return group.bot_id;
@@ -1261,35 +1271,59 @@ function createServer(db, telegram, options = {}) {
     const groupScope = requestedBotId ? { botId: requestedBotId } : scopeGroups(req.appUser);
     let groups = await db.listTelegramGroups(groupScope);
 
-    if (requestedBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
-      const me = await telegram.getMe(requestedBotId);
-      const membershipRows = await Promise.all(groups.map(async (group) => {
-        let membership;
-        try {
-          membership = await telegram.call(requestedBotId, 'getChatMember', {
-            chat_id: group.telegram_chat_id,
-            user_id: me.id,
-          });
-        } catch (error) {
-          if (Number(error?.telegramCode) !== 403) throw error;
-          await db.setTelegramGroupEnabledByChatAndBot(
-            group.telegram_chat_id,
-            requestedBotId,
-            false,
-          );
-          return null;
-        }
-        const active = !['left', 'kicked'].includes(membership.status);
-        if (!active) {
-          await db.setTelegramGroupEnabledByChatAndBot(
-            group.telegram_chat_id,
-            requestedBotId,
-            false,
-          );
-        }
-        return active ? group : null;
-      }));
-      groups = membershipRows.filter(Boolean);
+    // A refresh checks the bot's current membership of each saved group, so a
+    // removal Telegram never reported (or reported before this check existed)
+    // still retires the row. It applies to one bot: the bot an admin selected,
+    // or a normal user's own bot.
+    const refreshBotId = requestedBotId
+      || (req.appUser && req.appUser.role !== 'admin' && req.appUser.bot_id
+        ? String(req.appUser.bot_id)
+        : null);
+    if (refreshBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
+      let me = null;
+      try {
+        me = await telegram.getMe(refreshBotId);
+      } catch (error) {
+        // The saved list is still useful when the bot itself cannot be reached.
+        console.error(`Group refresh skipped for bot ${refreshBotId}:`, error.message);
+      }
+      if (me) {
+        const membershipRows = await Promise.all(groups.map(async (group) => {
+          let membership;
+          try {
+            membership = await telegram.call(refreshBotId, 'getChatMember', {
+              chat_id: group.telegram_chat_id,
+              user_id: me.id,
+            });
+          } catch (error) {
+            if (!botNoLongerInChat(error)) {
+              // Keep the group and let other groups refresh; one unexpected
+              // Telegram failure must not fail the whole list.
+              console.error(
+                `Membership check failed for group ${group.id} and bot ${refreshBotId}:`,
+                error.message,
+              );
+              return group;
+            }
+            await db.setTelegramGroupEnabledByChatAndBot(
+              group.telegram_chat_id,
+              refreshBotId,
+              false,
+            );
+            return null;
+          }
+          const active = !['left', 'kicked'].includes(membership.status);
+          if (!active) {
+            await db.setTelegramGroupEnabledByChatAndBot(
+              group.telegram_chat_id,
+              refreshBotId,
+              false,
+            );
+          }
+          return active ? group : null;
+        }));
+        groups = membershipRows.filter(Boolean);
+      }
     }
 
     res.json(groups);

@@ -1058,6 +1058,60 @@ test('admin group refresh scopes to one bot and disables stale memberships', asy
   }
 });
 
+test('group refresh disables "chat not found" groups and survives other Telegram errors', async () => {
+  const db = createMemoryDb();
+  for (const [id, name] of [[-2001, 'Current group'], [-2002, 'Never joined'], [-2003, 'Telegram hiccup']]) {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: id, group_name: name, service: null, bot_id: 'bot-a',
+    });
+  }
+  const telegramError = (code, description) => Object.assign(
+    new Error(`Telegram getChatMember failed: ${code} ${description}`),
+    { telegramCode: code, telegramDescription: description },
+  );
+  const telegram = {
+    async getMe() { return { id: 7001 }; },
+    async call(botId, method, params) {
+      assert.equal(botId, 'bot-a');
+      if (String(params.chat_id) === '-2002') throw telegramError(400, 'Bad Request: chat not found');
+      if (String(params.chat_id) === '-2003') throw telegramError(400, 'Bad Request: something else');
+      return { status: 'member' };
+    },
+  };
+  const users = {
+    'Bearer admin': { id: 'admin-1', telegram_user_id: '1002', role: 'admin', bot_id: null },
+    'Bearer user': { id: 'user-1', telegram_user_id: '1003', role: 'user', bot_id: 'bot-a' },
+  };
+  const server = createServer(db, telegram, {
+    requireAdminAuth: true,
+    verifyUser: async (req) => users[req.headers.authorization] || null,
+  }).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    // A normal user's own refresh retires the group their bot cannot reach.
+    const own = await fetch(`${baseUrl}/api/telegram-groups?refresh=1`, {
+      headers: { Authorization: 'Bearer user' },
+    });
+    assert.equal(own.status, 200);
+    assert.deepEqual(
+      (await own.json()).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup'],
+    );
+    // The admin view of the same bot no longer fails with a server error.
+    const admin = await fetch(`${baseUrl}/api/telegram-groups?bot_id=bot-a&refresh=1`, {
+      headers: { Authorization: 'Bearer admin' },
+    });
+    assert.equal(admin.status, 200);
+    assert.deepEqual(
+      (await db.listTelegramGroups({ botId: 'bot-a' })).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup'],
+    );
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
 test('webhook: bot added to a group captures that service target', async () => {
   await withServer(async ({ db, baseUrl }) => {
     const res = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
@@ -1101,6 +1155,32 @@ test('webhook: bot removed from a group hides that managed group', async () => {
     }));
     assert.equal(removed.status, 200);
     assert.equal(await db.getTarget('WHCL'), null);
+    assert.deepEqual(await db.listTelegramGroups(), []);
+  });
+});
+
+test('webhook: removal service message after my_chat_member keeps the group hidden', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const chat = { id: -100123, type: 'supergroup', title: 'Former Wheelchair Group' };
+    await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 21,
+      my_chat_member: { chat, new_chat_member: { status: 'administrator' } },
+    }));
+    await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 22,
+      my_chat_member: { chat, new_chat_member: { status: 'left' } },
+    }));
+    // Telegram follows the removal with "X removed <bot>" as a group message.
+    const serviceMessage = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 23,
+      message: {
+        message_id: 9,
+        chat,
+        from: { id: 555, first_name: 'Admin' },
+        left_chat_member: { id: 8632673727, is_bot: true, first_name: 'Flexi' },
+      },
+    }));
+    assert.equal(serviceMessage.status, 200);
     assert.deepEqual(await db.listTelegramGroups(), []);
   });
 });

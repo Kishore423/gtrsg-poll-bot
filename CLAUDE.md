@@ -149,10 +149,14 @@ Telegram bot OTP and a signed application session; roles are **admin | user**.
   succeeds only after Telegram accepts a test message sent by that bot to the
   exact selected group. Bot removal membership updates disable the matching
   `(Telegram chat, bot)` row, so managed lists contain current memberships only;
-  a later add or group message re-enables the same row. Admin user selection also
-  refreshes that bot's saved memberships against Telegram to retire stale rows
-  whose removal webhook predates this behavior. Telegram's 403 "bot was kicked"
-  reply disables that stale group and does not fail the rest of the list.
+  a later add or group message re-enables the same row. The "X removed <member>"
+  service message (`left_chat_member`) never re-enables a row: Telegram sends it
+  just after the bot's own removal update. Admin user selection, and a normal
+  user's own Home load, refresh that bot's saved memberships against Telegram to
+  retire stale rows whose removal webhook predates this behavior or never came.
+  Telegram's 403 "bot was kicked" and 400 "chat not found" replies disable that
+  stale group. Any other per-group Telegram error keeps the group, is logged,
+  and does not fail the rest of the list.
 - Task 8 migration: `npm run migrate:multi-tenant` creates/reuses WHCL and PSA
   bot records from `TELEGRAM_TOKEN_WHCL` / `TELEGRAM_TOKEN_PSA`, assigns legacy
   `telegram_groups.bot_id` service rows to `bot_ref`, and upserts the seed

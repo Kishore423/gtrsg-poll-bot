@@ -32,6 +32,12 @@ function parseUpdate(update) {
     return { type: 'ignore' };
   }
 
+  // "X removed <member>" service messages are not evidence that the bot is
+  // still in the group. When the removed member is this bot, Telegram delivers
+  // the service message just after my_chat_member, and treating it as
+  // group_seen would re-enable the row the removal had just disabled.
+  if (update.message?.left_chat_member) return { type: 'ignore' };
+
   if (update.message?.chat && ['group', 'supergroup'].includes(update.message.chat.type)) {
     return {
       type: 'group_seen',

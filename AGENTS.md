@@ -73,8 +73,11 @@
 > Telegram can only refresh a private user's handle after that user opens
 > Login_bot. A `chat not found` refresh retains cached data and prompts the user
 > to press Start; genuine Telegram API failures remain errors.
-> Managed-group membership refresh treats Telegram's 403 "bot was kicked" reply
-> as a stale membership, disables that group, and continues loading other groups.
+> Managed-group membership refresh treats Telegram's 403 "bot was kicked" and
+> 400 "chat not found" replies as a stale membership and disables that group.
+> Any other per-group Telegram error keeps the group, is logged, and does not
+> fail the list. Admin user selection and a normal user's own Home load both
+> refresh. A `left_chat_member` service message never re-enables a group.
 > `app_users.login_bot_verified_at`, not a prefilled `telegram_user_id`, proves
 > Login_bot enrollment. Poll-bot-observed migration IDs remain unverified until
 > a matching private Login_bot `/start`; OTP and sessions must fail closed until
