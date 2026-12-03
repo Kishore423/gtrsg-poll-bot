@@ -151,7 +151,9 @@ Telegram bot OTP and a signed application session; roles are **admin | user**.
   `(Telegram chat, bot)` row, so managed lists contain current memberships only;
   a later add or group message re-enables the same row. The "X removed <member>"
   service message (`left_chat_member`) never re-enables a row: Telegram sends it
-  just after the bot's own removal update. Admin user selection, and a normal
+  just after the bot's own removal update. Outgoing `migrate_to_chat_id` notices
+  also cannot revive the old chat; incoming migration notices still capture the
+  new chat ID. Admin user selection, and a normal
   user's own Home load, refresh that bot's saved memberships against Telegram to
   retire stale rows whose removal webhook predates this behavior or never came.
   Telegram's 403 "bot was kicked" and 400 "chat not found" replies disable that
@@ -791,7 +793,9 @@ live only in Vercel env + the local (gitignored) `.env`.
   port 3001 against live Supabase rows as a synthetic local admin. It skips
   Postgres startup schema patches, sets its sole DB session to
   `default_transaction_read_only=on`, and `src/server.js` rejects unsafe API
-  methods before repository or Telegram code runs. Use it only for
+  methods and every cron route (including GET/HEAD) before repository or
+  Telegram code runs. Group list requests skip live membership refresh and
+  return saved rows in this mode. Use it only for
   viewing/filtering and Excel/CSV-export verification. The configured Supabase
   login can still have write privileges, so this relies on the HTTP guard and
   transaction setting; it must never be used for bot actions, OTP, cron, or
@@ -839,7 +843,8 @@ live only in Vercel env + the local (gitignored) `.env`.
   of live Supabase data on `http://localhost:3001`. It loads the gitignored
   `.env.readonly`, uses one database session with `default_transaction_read_only`
   enabled, skips repository startup schema patches, and rejects all non-GET/HEAD/
-  OPTIONS API requests before they can reach the database or Telegram. Verify it
+  OPTIONS API requests plus every cron route before they can reach the database
+  or Telegram. Group lists use saved rows without live refresh. Verify it
   with `npm run verify:local-readonly`. This is for reading, filters, details, and
   export testing only; local mutation buttons intentionally return 403.
 - `npm run dev-telegram` — local long-polling harness to test the real WHCL/PSA

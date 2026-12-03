@@ -91,6 +91,58 @@ test('admin-only routes reject a provisioned non-admin', async () => {
       : null });
 });
 
+test('local read-only group refresh returns saved groups without Telegram checks or writes', async () => {
+  await withServer(async ({ db, telegram, baseUrl }) => {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: -1100, group_name: 'Saved group', service: null, bot_id: 'bot-a',
+    });
+    const saved = await db.listTelegramGroups({ botId: 'bot-a' });
+    let telegramCalls = 0;
+    let writes = 0;
+    telegram.getMe = async () => { telegramCalls += 1; return { id: 101 }; };
+    telegram.call = async () => { telegramCalls += 1; return { status: 'left' }; };
+    db.setTelegramGroupEnabledByChatAndBot = async () => {
+      writes += 1;
+      throw new Error('cannot execute UPDATE in a read-only transaction');
+    };
+    const response = await fetch(`${baseUrl}/api/telegram-groups?bot_id=bot-a&refresh=1`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), saved);
+    assert.equal(telegramCalls, 0);
+    assert.equal(writes, 0);
+  }, {
+    localReadOnly: true,
+    requireAdminAuth: true,
+    verifyUser: async () => ({ id: 'local-admin', role: 'admin', bot_id: null }),
+  });
+});
+
+test('local read-only mode rejects cron GET, HEAD, and OPTIONS before scheduler work', async () => {
+  const work = [];
+  const fake = (label) => new Proxy({}, {
+    get(_target, method) {
+      return async () => { work.push(`${label}.${String(method)}`); return []; };
+    },
+  });
+  const server = createServer(fake('db'), fake('telegram'), {
+    localReadOnly: true,
+    appUrl: 'https://example.test',
+  }).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    for (const path of ['scheduler', 'weekly', 'confirmations']) {
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        const response = await fetch(`${baseUrl}/api/cron/${path}`, { method });
+        assert.equal(response.status, 403, `${method} ${path} must be blocked`);
+      }
+    }
+    assert.deepEqual(work, [], 'no repository or Telegram call may run');
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test('admin can restore enabled dedicated-bot webhooks without exposing bot tokens', async () => {
   const webhookCalls = [];
   const db = {
@@ -1225,6 +1277,37 @@ test('webhook: removal service message after my_chat_member keeps the group hidd
     }));
     assert.equal(serviceMessage.status, 200);
     assert.deepEqual(await db.listTelegramGroups(), []);
+  });
+});
+
+test('webhook: outgoing migration notice keeps the old row hidden and preserves the new chat', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const oldChat = { id: -100123, type: 'group', title: 'Old group' };
+    const newChat = { id: -100999, type: 'supergroup', title: 'Upgraded group' };
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: oldChat.id, group_name: oldChat.title, service: 'WHCL', bot_id: 'WHCL',
+    });
+    await db.setTelegramGroupEnabledByChatAndBot(oldChat.id, 'WHCL', false);
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: oldChat.id, group_name: 'Other bot group', service: 'PSA', bot_id: 'PSA',
+    });
+    const incoming = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 24,
+      message: { message_id: 1, chat: newChat, migrate_from_chat_id: oldChat.id },
+    }));
+    assert.equal(incoming.status, 200);
+    const before = await db.listTelegramGroups();
+    assert.ok(before.some((group) => group.bot_id === 'WHCL'
+      && group.telegram_chat_id === String(newChat.id)));
+    const outgoing = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 25,
+      message: { message_id: 10, chat: oldChat, migrate_to_chat_id: newChat.id },
+    }));
+    assert.equal(outgoing.status, 200);
+    assert.deepEqual(await db.listTelegramGroups(), before);
+    assert.equal((await db.getTarget('WHCL')).chat_id, String(newChat.id));
+    assert.equal((await db.listTelegramGroups({ botId: 'PSA' }))[0].telegram_chat_id,
+      String(oldChat.id));
   });
 });
 

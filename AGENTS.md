@@ -79,7 +79,8 @@
 > fail the list. Membership refresh uses one attempt per Telegram call with a
 > two-second timeout, retaining saved groups when Telegram stalls. Admin user
 > selection and a normal user's own Home load both refresh. A
-> `left_chat_member` service message never re-enables a group.
+> `left_chat_member` or outgoing `migrate_to_chat_id` service message never
+> re-enables a group. Incoming migration notices still capture the new chat ID.
 > The scheduler also refreshes every enabled group for its own bot before
 > scheduled sends, so old stale rows retire without a user opening Home.
 > It cancels unsent polls for disabled groups; a `sending` claim is cancelled
@@ -332,7 +333,9 @@ Vercel Cron** for hosting/scheduling.
   port 3001 against live Supabase rows as a synthetic local admin. It skips
   Postgres startup schema patches, sets its sole DB session to
   `default_transaction_read_only=on`, and `src/server.js` rejects every unsafe
-  API method before repository/Telegram code runs. Use it for viewing/filtering
+  API method and every cron route (including GET/HEAD) before repository/Telegram
+  code runs. Group list requests skip live membership refresh and return saved
+  rows in this mode. Use it for viewing/filtering
   and Excel/CSV export verification only; mutation buttons must remain blocked.
   `npm run verify:local-readonly` confirms visible production rows and the
   read-only transaction. The configured Supabase login can still have write

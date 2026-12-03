@@ -36,7 +36,12 @@ function parseUpdate(update) {
   // still in the group. When the removed member is this bot, Telegram delivers
   // the service message just after my_chat_member, and treating it as
   // group_seen would re-enable the row the removal had just disabled.
-  if (update.message?.left_chat_member) return { type: 'ignore' };
+  // The outgoing migration notice likewise describes an obsolete chat ID.
+  // Incoming migrate_from_chat_id messages belong to the new supergroup and
+  // still fall through to group_seen so that its current ID is captured.
+  if (update.message?.left_chat_member || update.message?.migrate_to_chat_id) {
+    return { type: 'ignore' };
+  }
 
   if (update.message?.chat && ['group', 'supergroup'].includes(update.message.chat.type)) {
     return {

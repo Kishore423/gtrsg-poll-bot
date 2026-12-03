@@ -347,7 +347,9 @@ function createServer(db, telegram, options = {}) {
   app.use(express.json({ limit: '300kb' }));
   if (options.localReadOnly) {
     app.use('/api', (req, res, next) => {
-      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+      // Cron uses GET in production, but still performs external actions.
+      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+          !/^\/cron(?:\/|$)/i.test(req.path)) return next();
       return res.status(403).json({
         error: 'Local read-only mode: changes, Telegram actions, and scheduler runs are disabled.',
       });
@@ -1324,7 +1326,8 @@ function createServer(db, telegram, options = {}) {
       || (req.appUser && req.appUser.role !== 'admin' && req.appUser.bot_id
         ? String(req.appUser.bot_id)
         : null);
-    if (refreshBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
+    if (!options.localReadOnly && refreshBotId && req.query.refresh === '1' &&
+        db.setTelegramGroupEnabledByChatAndBot) {
       groups = (await refreshGroupMemberships(db, telegram, groups)).groups;
     }
 
