@@ -272,6 +272,51 @@ function botNoLongerInChat(error) {
   return code === 400 && /chat not found/i.test(description);
 }
 
+async function refreshGroupMemberships(db, telegram, groups) {
+  const byBot = new Map();
+  for (const group of groups) {
+    const botId = String(group.bot_id);
+    if (!byBot.has(botId)) byBot.set(botId, []);
+    byBot.get(botId).push(group);
+  }
+  const retired = new Set();
+  const failures = [];
+  await Promise.all([...byBot].map(async ([botId, botGroups]) => {
+    let me;
+    try {
+      me = await telegram.getMe(botId, { maxAttempts: 1, timeoutMs: 2_000 });
+    } catch (error) {
+      console.error('Group refresh skipped for bot %s: %s', botId, error.message);
+      failures.push({ botId, error: error.message });
+      return;
+    }
+    await Promise.all(botGroups.map(async (group) => {
+      try {
+        const membership = await telegram.call(botId, 'getChatMember', {
+          chat_id: group.telegram_chat_id,
+          user_id: me.id,
+        }, { maxAttempts: 1, timeoutMs: 2_000 });
+        if (!['left', 'kicked'].includes(membership.status)) return;
+      } catch (error) {
+        if (!botNoLongerInChat(error)) {
+          console.error('Membership check failed for group %s and bot %s: %s',
+            group.id, botId, error.message);
+          failures.push({ botId, groupId: group.id, error: error.message });
+          return;
+        }
+      }
+      try {
+        await db.setTelegramGroupEnabledByChatAndBot(group.telegram_chat_id, botId, false);
+        retired.add(group.id);
+      } catch (error) {
+        failures.push({ botId, groupId: group.id, error: error.message });
+        console.error('Could not retire group %s for bot %s: %s', group.id, botId, error.message);
+      }
+    }));
+  }));
+  return { groups: groups.filter((group) => !retired.has(group.id)), retired: retired.size, failures };
+}
+
 function resolveTelegramGroupService(group, fallback = 'PRIMARY') {
   if (ROUTED_SERVICES.includes(group?.service)) return group.service;
   if (ROUTED_SERVICES.includes(group?.bot_id)) return group.bot_id;
@@ -1280,48 +1325,7 @@ function createServer(db, telegram, options = {}) {
         ? String(req.appUser.bot_id)
         : null);
     if (refreshBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
-      let me = null;
-      try {
-        me = await telegram.getMe(refreshBotId, { maxAttempts: 1, timeoutMs: 2_000 });
-      } catch (error) {
-        // The saved list is still useful when the bot itself cannot be reached.
-        console.error('Group refresh skipped for bot %s: %s', refreshBotId, error.message);
-      }
-      if (me) {
-        const membershipRows = await Promise.all(groups.map(async (group) => {
-          let membership;
-          try {
-            membership = await telegram.call(refreshBotId, 'getChatMember', {
-              chat_id: group.telegram_chat_id,
-              user_id: me.id,
-            }, { maxAttempts: 1, timeoutMs: 2_000 });
-          } catch (error) {
-            if (!botNoLongerInChat(error)) {
-              // Keep the group and let other groups refresh; one unexpected
-              // Telegram failure must not fail the whole list.
-              console.error('Membership check failed for group %s and bot %s: %s',
-                group.id, refreshBotId, error.message);
-              return group;
-            }
-            await db.setTelegramGroupEnabledByChatAndBot(
-              group.telegram_chat_id,
-              refreshBotId,
-              false,
-            );
-            return null;
-          }
-          const active = !['left', 'kicked'].includes(membership.status);
-          if (!active) {
-            await db.setTelegramGroupEnabledByChatAndBot(
-              group.telegram_chat_id,
-              refreshBotId,
-              false,
-            );
-          }
-          return active ? group : null;
-        }));
-        groups = membershipRows.filter(Boolean);
-      }
+      groups = (await refreshGroupMemberships(db, telegram, groups)).groups;
     }
 
     res.json(groups);
@@ -1911,10 +1915,17 @@ function createServer(db, telegram, options = {}) {
   app.all('/api/cron/scheduler', wrap(async (req, res) => {
     if (!cronGuard(req, res)) return;
     const webhooks = await repairDedicatedBotWebhookDrift();
+    const memberships = db.listTelegramGroups && db.setTelegramGroupEnabledByChatAndBot
+      ? await refreshGroupMemberships(db, telegram, await db.listTelegramGroups())
+      : { retired: 0, failures: [] };
+    const retiredPolls = db.cancelUnsentPollsForDisabledGroups
+      ? await db.cancelUnsentPollsForDisabledGroups()
+      : 0;
     const polls = await runScheduledPolls(db, telegram);
     const closures = await runScheduledClosures(db, telegram);
     const confirmations = await runScheduledConfirmations(db, telegram);
-    res.json({ polls: polls.length, closures: closures.length, confirmations: confirmations.length, webhooks });
+    res.json({ polls: polls.length, closures: closures.length, confirmations: confirmations.length,
+      webhooks, memberships: { retired: memberships.retired, failures: memberships.failures }, retiredPolls });
   }));
 
   return app;

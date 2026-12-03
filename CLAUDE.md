@@ -159,6 +159,12 @@ Telegram bot OTP and a signed application session; roles are **admin | user**.
   and does not fail the rest of the list. Membership refresh makes one attempt
   per Telegram call with a two-second timeout, retaining saved groups if
   Telegram stalls.
+  The scheduler refreshes every enabled group for its own bot before scheduled
+  sends, so old stale rows retire without a user opening Home. It cancels
+  unsent polls for disabled groups; a `sending` claim is cancelled only after
+  ten minutes, and an uncertain send is never resent automatically. Disabled
+  groups are excluded from template generation, and the poll claim function
+  checks group membership before changing status.
 - Task 8 migration: `npm run migrate:multi-tenant` creates/reuses WHCL and PSA
   bot records from `TELEGRAM_TOKEN_WHCL` / `TELEGRAM_TOKEN_PSA`, assigns legacy
   `telegram_groups.bot_id` service rows to `bot_ref`, and upserts the seed

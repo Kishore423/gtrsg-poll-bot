@@ -80,6 +80,12 @@
 > two-second timeout, retaining saved groups when Telegram stalls. Admin user
 > selection and a normal user's own Home load both refresh. A
 > `left_chat_member` service message never re-enables a group.
+> The scheduler also refreshes every enabled group for its own bot before
+> scheduled sends, so old stale rows retire without a user opening Home.
+> It cancels unsent polls for disabled groups; a `sending` claim is cancelled
+> only after ten minutes, and an uncertain send is never resent automatically.
+> Disabled groups are excluded from template generation, and the poll claim
+> function checks group membership before changing status.
 > `app_users.login_bot_verified_at`, not a prefilled `telegram_user_id`, proves
 > Login_bot enrollment. Poll-bot-observed migration IDs remain unverified until
 > a matching private Login_bot `/start`; OTP and sessions must fail closed until

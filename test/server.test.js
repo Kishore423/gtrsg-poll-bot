@@ -174,6 +174,40 @@ test('production scheduler repairs a dedicated bot webhook that no longer points
   }
 });
 
+test('scheduler automatically retires stale memberships for both bots sharing a chat', async () => {
+  const db = createMemoryDb();
+  for (const botId of ['sonia-bot', 'flexi-bot']) {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: -1900, group_name: 'Gtr Poll', service: null, bot_id: botId,
+    });
+  }
+  const checked = [];
+  const telegram = {
+    async getMe(botId) { return { id: botId === 'sonia-bot' ? 101 : 202 }; },
+    async call(botId, method, params) {
+      assert.equal(method, 'getChatMember');
+      checked.push([botId, String(params.chat_id)]);
+      if (botId === 'sonia-bot') return { status: 'left' };
+      const error = new Error('bot was kicked');
+      error.telegramCode = 403;
+      throw error;
+    },
+  };
+  const server = createServer(db, telegram).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/api/cron/scheduler`;
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).memberships.retired, 2);
+    assert.deepEqual(checked.sort(), [['flexi-bot', '-1900'], ['sonia-bot', '-1900']]);
+    assert.deepEqual(await db.listTelegramGroups(), []);
+    assert.equal((await (await fetch(url)).json()).memberships.retired, 0);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test('admin webhook restoration reports a partial Telegram failure without hiding restored bots', async () => {
   const db = {
     async listBots() {
