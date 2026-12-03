@@ -35,6 +35,19 @@ from public.webhook_events w
 where p.bot_id is null and w.telegram_update_id = p.telegram_update_id
   and w.update_type = 'poll_answer';
 
+-- Votes restored by hand from screenshots never arrived through a webhook, so
+-- they have no receipt. They carry synthetic negative update IDs (Telegram's
+-- are positive) and a source tag. Attribute them to the bot that owns the
+-- poll's Telegram group, which is the bot that posted the poll. Any other
+-- unattributed row still stops this migration below.
+update public.poll_response_events p set bot_id = coalesce(g.bot_ref::text, g.bot_id)
+from public.scheduled_polls sp
+join public.telegram_groups g on g.id = sp.telegram_group_id
+where p.bot_id is null and sp.id = p.scheduled_poll_id
+  and p.telegram_update_id < 0
+  and jsonb_typeof(p.raw_payload) = 'string'
+  and p.raw_payload #>> '{}' like '{"source":"manual_screenshot_reconciliation"%';
+
 do $$
 begin
   if exists (select 1 from public.poll_response_events where bot_id is null) then
