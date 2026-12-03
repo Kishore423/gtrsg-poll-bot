@@ -193,6 +193,9 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
         query(text);
         return Promise.resolve([]);
       }
+      if (/^\s*with stopped as\b/i.test(text)) {
+        return Promise.resolve([{ count: Number(query(text)) }]);
+      }
       assert.match(text, /^\s*(select|with)\b/i);
       return Promise.resolve(rows(text));
     } });
@@ -729,6 +732,47 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
         where id='${target.confirmation}'`);
       assert.equal(query(`select telegram_message_id from claim_due_confirmations_v2(50)
         where id='${target.confirmation}'`), '77');
+    });
+
+    await t.test('disabled groups cannot claim polls and stale unsent claims retire automatically', async () => {
+      const owner = newGroup();
+      const pollIds = [randomUUID(), randomUUID(), randomUUID()];
+      const eventIds = pollIds.map(() => randomUUID());
+      const confirmationIds = pollIds.map(() => randomUUID());
+      const statuses = ['scheduled', 'sending', 'sending'];
+      for (let i = 0; i < pollIds.length; i += 1) {
+        query(`
+          insert into events(id,telegram_group_id,title,event_date)
+            values ('${eventIds[i]}','${owner.group}','Disabled group event','2026-12-20');
+          insert into scheduled_polls(id,event_id,telegram_group_id,weekly_schedule_id,
+            poll_title,poll_question,poll_options,status,resolved_release_at,claimed_at)
+            values ('${pollIds[i]}','${eventIds[i]}','${owner.group}','${owner.schedule}',
+              'Fixture','Fixture poll','["A","B"]','${statuses[i]}',now()-interval '1 hour',
+              ${i === 1 ? "now()-interval '11 minutes'" : i === 2 ? 'now()' : 'null'});
+          insert into confirmation_messages(id,event_id,telegram_group_id,scheduled_poll_id,
+            resolved_send_at,status)
+            values ('${confirmationIds[i]}','${eventIds[i]}','${owner.group}',
+              '${pollIds[i]}',now()+interval '1 day','scheduled');
+        `);
+      }
+      query(`update telegram_groups set enabled=false where id='${owner.group}'`);
+      assert.ok(!(await executingRepository.listManagedWeeklySchedules())
+        .some((schedule) => schedule.id === owner.schedule),
+      'the scheduler must not generate replacement polls for a disabled group');
+      assert.equal(query(`select count(*) from claim_due_polls(10)
+        where id=any(${idsSql(pollIds)})`), '0');
+      assert.equal(query(`select status from scheduled_polls where id='${pollIds[0]}'`), 'scheduled',
+        'a disabled group must not be marked sending by the claim function');
+      assert.equal(await executingRepository.cancelUnsentPollsForDisabledGroups(), 2);
+      assert.deepEqual(rows(`select status from scheduled_polls where id=any(${idsSql(pollIds)})
+        order by id`).map((row) => row.status).sort(), ['cancelled', 'cancelled', 'sending']);
+      assert.equal(query(`select status from scheduled_polls where id='${pollIds[2]}'`), 'sending',
+        'an in-flight send must not be cancelled');
+      query(`update scheduled_polls set claimed_at=now()-interval '11 minutes'
+        where id='${pollIds[2]}'`);
+      assert.equal(await executingRepository.cancelUnsentPollsForDisabledGroups(), 1);
+      assert.equal(query(`select count(*) from confirmation_messages
+        where id=any(${idsSql(confirmationIds)}) and status='cancelled'`), '3');
     });
 
     async function exerciseConfirmationMigration() {

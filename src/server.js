@@ -262,6 +262,61 @@ function pollClearBinding(ids) {
   return crypto.createHash('sha256').update(ids.join(',')).digest('hex');
 }
 
+// Telegram answers getChatMember with 403 once a bot is kicked, and with
+// 400 "chat not found" when the bot is no longer a member (or never was) of
+// that chat. Both mean this bot cannot reach the group.
+function botNoLongerInChat(error) {
+  const code = Number(error?.telegramCode);
+  if (code === 403) return true;
+  const description = String(error?.telegramDescription || error?.message || '');
+  return code === 400 && /chat not found/i.test(description);
+}
+
+async function refreshGroupMemberships(db, telegram, groups) {
+  const byBot = new Map();
+  for (const group of groups) {
+    const botId = String(group.bot_id);
+    if (!byBot.has(botId)) byBot.set(botId, []);
+    byBot.get(botId).push(group);
+  }
+  const retired = new Set();
+  const failures = [];
+  await Promise.all([...byBot].map(async ([botId, botGroups]) => {
+    let me;
+    try {
+      me = await telegram.getMe(botId, { maxAttempts: 1, timeoutMs: 2_000 });
+    } catch (error) {
+      console.error('Group refresh skipped for bot %s: %s', botId, error.message);
+      failures.push({ botId, error: error.message });
+      return;
+    }
+    await Promise.all(botGroups.map(async (group) => {
+      try {
+        const membership = await telegram.call(botId, 'getChatMember', {
+          chat_id: group.telegram_chat_id,
+          user_id: me.id,
+        }, { maxAttempts: 1, timeoutMs: 2_000 });
+        if (!['left', 'kicked'].includes(membership.status)) return;
+      } catch (error) {
+        if (!botNoLongerInChat(error)) {
+          console.error('Membership check failed for group %s and bot %s: %s',
+            group.id, botId, error.message);
+          failures.push({ botId, groupId: group.id, error: error.message });
+          return;
+        }
+      }
+      try {
+        await db.setTelegramGroupEnabledByChatAndBot(group.telegram_chat_id, botId, false);
+        retired.add(group.id);
+      } catch (error) {
+        failures.push({ botId, groupId: group.id, error: error.message });
+        console.error('Could not retire group %s for bot %s: %s', group.id, botId, error.message);
+      }
+    }));
+  }));
+  return { groups: groups.filter((group) => !retired.has(group.id)), retired: retired.size, failures };
+}
+
 function resolveTelegramGroupService(group, fallback = 'PRIMARY') {
   if (ROUTED_SERVICES.includes(group?.service)) return group.service;
   if (ROUTED_SERVICES.includes(group?.bot_id)) return group.bot_id;
@@ -292,7 +347,9 @@ function createServer(db, telegram, options = {}) {
   app.use(express.json({ limit: '300kb' }));
   if (options.localReadOnly) {
     app.use('/api', (req, res, next) => {
-      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+      // Cron uses GET in production, but still performs external actions.
+      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+          !/^\/cron(?:\/|$)/i.test(req.path)) return next();
       return res.status(403).json({
         error: 'Local read-only mode: changes, Telegram actions, and scheduler runs are disabled.',
       });
@@ -1261,35 +1318,17 @@ function createServer(db, telegram, options = {}) {
     const groupScope = requestedBotId ? { botId: requestedBotId } : scopeGroups(req.appUser);
     let groups = await db.listTelegramGroups(groupScope);
 
-    if (requestedBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
-      const me = await telegram.getMe(requestedBotId);
-      const membershipRows = await Promise.all(groups.map(async (group) => {
-        let membership;
-        try {
-          membership = await telegram.call(requestedBotId, 'getChatMember', {
-            chat_id: group.telegram_chat_id,
-            user_id: me.id,
-          });
-        } catch (error) {
-          if (Number(error?.telegramCode) !== 403) throw error;
-          await db.setTelegramGroupEnabledByChatAndBot(
-            group.telegram_chat_id,
-            requestedBotId,
-            false,
-          );
-          return null;
-        }
-        const active = !['left', 'kicked'].includes(membership.status);
-        if (!active) {
-          await db.setTelegramGroupEnabledByChatAndBot(
-            group.telegram_chat_id,
-            requestedBotId,
-            false,
-          );
-        }
-        return active ? group : null;
-      }));
-      groups = membershipRows.filter(Boolean);
+    // A refresh checks the bot's current membership of each saved group, so a
+    // removal Telegram never reported (or reported before this check existed)
+    // still retires the row. It applies to one bot: the bot an admin selected,
+    // or a normal user's own bot.
+    const refreshBotId = requestedBotId
+      || (req.appUser && req.appUser.role !== 'admin' && req.appUser.bot_id
+        ? String(req.appUser.bot_id)
+        : null);
+    if (!options.localReadOnly && refreshBotId && req.query.refresh === '1' &&
+        db.setTelegramGroupEnabledByChatAndBot) {
+      groups = (await refreshGroupMemberships(db, telegram, groups)).groups;
     }
 
     res.json(groups);
@@ -1879,10 +1918,17 @@ function createServer(db, telegram, options = {}) {
   app.all('/api/cron/scheduler', wrap(async (req, res) => {
     if (!cronGuard(req, res)) return;
     const webhooks = await repairDedicatedBotWebhookDrift();
+    const memberships = db.listTelegramGroups && db.setTelegramGroupEnabledByChatAndBot
+      ? await refreshGroupMemberships(db, telegram, await db.listTelegramGroups())
+      : { retired: 0, failures: [] };
+    const retiredPolls = db.cancelUnsentPollsForDisabledGroups
+      ? await db.cancelUnsentPollsForDisabledGroups()
+      : 0;
     const polls = await runScheduledPolls(db, telegram);
     const closures = await runScheduledClosures(db, telegram);
     const confirmations = await runScheduledConfirmations(db, telegram);
-    res.json({ polls: polls.length, closures: closures.length, confirmations: confirmations.length, webhooks });
+    res.json({ polls: polls.length, closures: closures.length, confirmations: confirmations.length,
+      webhooks, memberships: { retired: memberships.retired, failures: memberships.failures }, retiredPolls });
   }));
 
   return app;

@@ -81,6 +81,8 @@ function createPostgresDb({ sql = createSql(), readOnly = false } = {}) {
           select sp.id
           from scheduled_polls sp
           join events e on e.id=sp.event_id
+          join telegram_groups available_group on available_group.id=sp.telegram_group_id
+            and available_group.enabled
           left join weekly_poll_schedules w on w.id=sp.weekly_schedule_id
           where sp.enabled and sp.status in ('scheduled','failed')
             and sp.resolved_release_at <= now()
@@ -625,6 +627,29 @@ function createRepository(sql, initPromise) {
         returning id`;
       return rows.length > 0;
     },
+    async cancelUnsentPollsForDisabledGroups() {
+      await initPromise;
+      const [result] = await sql`
+        with stopped as (
+          update scheduled_polls sp set status='cancelled', claim_token=null,
+            claimed_at=null, last_error='Bot is no longer in the Telegram group',
+            updated_at=now()
+          from telegram_groups g
+          where g.id=sp.telegram_group_id and not g.enabled
+            and sp.telegram_poll_id is null and sp.telegram_message_id is null
+            and (sp.status in ('draft','scheduled','failed') or
+              (sp.status='sending' and sp.claimed_at < now() - interval '10 minutes'))
+          returning sp.id
+        ), stopped_confirmations as (
+          update confirmation_messages cm set status='cancelled', claim_token=null,
+            claimed_at=null, updated_at=now()
+          where cm.scheduled_poll_id in (select id from stopped)
+            and cm.status in ('draft','scheduled','failed')
+          returning cm.id
+        )
+        select count(*)::integer as count from stopped`;
+      return result.count;
+    },
     async getTelegramGroup(id) {
       const [row] = await sql`select id,telegram_chat_id::text,group_name,service,
           coalesce(bot_ref::text, bot_id) as bot_id, bot_ref, enabled
@@ -683,7 +708,8 @@ function createRepository(sql, initPromise) {
     },
     async listManagedWeeklySchedules() {
       return sql`select w.*,g.group_name,g.service,coalesce(g.bot_ref::text, g.bot_id) as bot_id,g.bot_ref from weekly_poll_schedules w
-        join telegram_groups g on g.id=w.telegram_group_id order by g.group_name,w.event_category nulls first`;
+        join telegram_groups g on g.id=w.telegram_group_id and g.enabled
+        order by g.group_name,w.event_category nulls first`;
     },
     async upsertManagedWeeklySchedule(value) {
       const [row] = await sql`insert into weekly_poll_schedules
@@ -1205,10 +1231,12 @@ function createRepository(sql, initPromise) {
     async claimSpecificPoll(id) {
       const [row] = await sql`
         with claimed as (
-          update scheduled_polls set status='sending', claim_token=gen_random_uuid(),
+          update scheduled_polls sp set status='sending', claim_token=gen_random_uuid(),
             claimed_at=now(), updated_at=now()
-          where id=${id}::uuid and status in ('draft','scheduled','failed')
-          returning *
+          from telegram_groups g
+          where sp.id=${id}::uuid and sp.status in ('draft','scheduled','failed')
+            and g.id=sp.telegram_group_id and g.enabled
+          returning sp.*
         )
         select c.id, c.event_id, c.telegram_group_id, coalesce(g.bot_ref::text, g.bot_id) as service,
           g.telegram_chat_id, c.poll_question, c.poll_options, c.claim_token

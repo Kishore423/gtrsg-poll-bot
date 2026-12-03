@@ -91,6 +91,58 @@ test('admin-only routes reject a provisioned non-admin', async () => {
       : null });
 });
 
+test('local read-only group refresh returns saved groups without Telegram checks or writes', async () => {
+  await withServer(async ({ db, telegram, baseUrl }) => {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: -1100, group_name: 'Saved group', service: null, bot_id: 'bot-a',
+    });
+    const saved = await db.listTelegramGroups({ botId: 'bot-a' });
+    let telegramCalls = 0;
+    let writes = 0;
+    telegram.getMe = async () => { telegramCalls += 1; return { id: 101 }; };
+    telegram.call = async () => { telegramCalls += 1; return { status: 'left' }; };
+    db.setTelegramGroupEnabledByChatAndBot = async () => {
+      writes += 1;
+      throw new Error('cannot execute UPDATE in a read-only transaction');
+    };
+    const response = await fetch(`${baseUrl}/api/telegram-groups?bot_id=bot-a&refresh=1`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), saved);
+    assert.equal(telegramCalls, 0);
+    assert.equal(writes, 0);
+  }, {
+    localReadOnly: true,
+    requireAdminAuth: true,
+    verifyUser: async () => ({ id: 'local-admin', role: 'admin', bot_id: null }),
+  });
+});
+
+test('local read-only mode rejects cron GET, HEAD, and OPTIONS before scheduler work', async () => {
+  const work = [];
+  const fake = (label) => new Proxy({}, {
+    get(_target, method) {
+      return async () => { work.push(`${label}.${String(method)}`); return []; };
+    },
+  });
+  const server = createServer(fake('db'), fake('telegram'), {
+    localReadOnly: true,
+    appUrl: 'https://example.test',
+  }).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    for (const path of ['scheduler', 'weekly', 'confirmations']) {
+      for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+        const response = await fetch(`${baseUrl}/api/cron/${path}`, { method });
+        assert.equal(response.status, 403, `${method} ${path} must be blocked`);
+      }
+    }
+    assert.deepEqual(work, [], 'no repository or Telegram call may run');
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test('admin can restore enabled dedicated-bot webhooks without exposing bot tokens', async () => {
   const webhookCalls = [];
   const db = {
@@ -169,6 +221,40 @@ test('production scheduler repairs a dedicated bot webhook that no longer points
       'https://gtrsg-poll-bot.vercel.app/api/telegram/wheelchair-bot',
       'secret',
     ]]);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test('scheduler automatically retires stale memberships for both bots sharing a chat', async () => {
+  const db = createMemoryDb();
+  for (const botId of ['sonia-bot', 'flexi-bot']) {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: -1900, group_name: 'Gtr Poll', service: null, bot_id: botId,
+    });
+  }
+  const checked = [];
+  const telegram = {
+    async getMe(botId) { return { id: botId === 'sonia-bot' ? 101 : 202 }; },
+    async call(botId, method, params) {
+      assert.equal(method, 'getChatMember');
+      checked.push([botId, String(params.chat_id)]);
+      if (botId === 'sonia-bot') return { status: 'left' };
+      const error = new Error('bot was kicked');
+      error.telegramCode = 403;
+      throw error;
+    },
+  };
+  const server = createServer(db, telegram).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/api/cron/scheduler`;
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).memberships.retired, 2);
+    assert.deepEqual(checked.sort(), [['flexi-bot', '-1900'], ['sonia-bot', '-1900']]);
+    assert.deepEqual(await db.listTelegramGroups(), []);
+    assert.equal((await (await fetch(url)).json()).memberships.retired, 0);
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
@@ -1058,6 +1144,69 @@ test('admin group refresh scopes to one bot and disables stale memberships', asy
   }
 });
 
+test('group refresh disables "chat not found" groups and survives other Telegram errors', async () => {
+  const db = createMemoryDb();
+  for (const [id, name] of [[-2001, 'Current group'], [-2002, 'Never joined'],
+    [-2003, 'Telegram hiccup'], [-2004, 'Timed out']]) {
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: id, group_name: name, service: null, bot_id: 'bot-a',
+    });
+  }
+  const telegramError = (code, description) => Object.assign(
+    new Error(`Telegram getChatMember failed: ${code} ${description}`),
+    { telegramCode: code, telegramDescription: description },
+  );
+  const telegram = {
+    async getMe() { return { id: 7001 }; },
+    async call(botId, method, params) {
+      assert.equal(botId, 'bot-a');
+      if (String(params.chat_id) === '-2002') throw telegramError(400, 'Bad Request: chat not found');
+      if (String(params.chat_id) === '-2003') throw telegramError(400, 'Bad Request: something else');
+      if (String(params.chat_id) === '-2004') throw new DOMException('Telegram timed out', 'TimeoutError');
+      return { status: 'member' };
+    },
+  };
+  const users = {
+    'Bearer admin': { id: 'admin-1', telegram_user_id: '1002', role: 'admin', bot_id: null },
+    'Bearer user': { id: 'user-1', telegram_user_id: '1003', role: 'user', bot_id: 'bot-a' },
+  };
+  const server = createServer(db, telegram, {
+    requireAdminAuth: true,
+    verifyUser: async (req) => users[req.headers.authorization] || null,
+  }).listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    // A normal user's own refresh retires the group their bot cannot reach.
+    const own = await fetch(`${baseUrl}/api/telegram-groups?refresh=1`, {
+      headers: { Authorization: 'Bearer user' },
+    });
+    assert.equal(own.status, 200);
+    assert.deepEqual(
+      (await own.json()).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup', 'Timed out'],
+    );
+    // The admin view of the same bot no longer fails with a server error.
+    const admin = await fetch(`${baseUrl}/api/telegram-groups?bot_id=bot-a&refresh=1`, {
+      headers: { Authorization: 'Bearer admin' },
+    });
+    assert.equal(admin.status, 200);
+    assert.deepEqual(
+      (await db.listTelegramGroups({ botId: 'bot-a' })).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup', 'Timed out'],
+    );
+    telegram.getMe = async () => { throw new DOMException('Telegram timed out', 'TimeoutError'); };
+    const unavailable = await fetch(`${baseUrl}/api/telegram-groups?refresh=1`, {
+      headers: { Authorization: 'Bearer user' },
+    });
+    assert.equal(unavailable.status, 200);
+    assert.deepEqual((await unavailable.json()).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup', 'Timed out']);
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
 test('webhook: bot added to a group captures that service target', async () => {
   await withServer(async ({ db, baseUrl }) => {
     const res = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
@@ -1102,6 +1251,63 @@ test('webhook: bot removed from a group hides that managed group', async () => {
     assert.equal(removed.status, 200);
     assert.equal(await db.getTarget('WHCL'), null);
     assert.deepEqual(await db.listTelegramGroups(), []);
+  });
+});
+
+test('webhook: removal service message after my_chat_member keeps the group hidden', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const chat = { id: -100123, type: 'supergroup', title: 'Former Wheelchair Group' };
+    await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 21,
+      my_chat_member: { chat, new_chat_member: { status: 'administrator' } },
+    }));
+    await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 22,
+      my_chat_member: { chat, new_chat_member: { status: 'left' } },
+    }));
+    // Telegram follows the removal with "X removed <bot>" as a group message.
+    const serviceMessage = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 23,
+      message: {
+        message_id: 9,
+        chat,
+        from: { id: 555, first_name: 'Admin' },
+        left_chat_member: { id: 8632673727, is_bot: true, first_name: 'Flexi' },
+      },
+    }));
+    assert.equal(serviceMessage.status, 200);
+    assert.deepEqual(await db.listTelegramGroups(), []);
+  });
+});
+
+test('webhook: outgoing migration notice keeps the old row hidden and preserves the new chat', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const oldChat = { id: -100123, type: 'group', title: 'Old group' };
+    const newChat = { id: -100999, type: 'supergroup', title: 'Upgraded group' };
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: oldChat.id, group_name: oldChat.title, service: 'WHCL', bot_id: 'WHCL',
+    });
+    await db.setTelegramGroupEnabledByChatAndBot(oldChat.id, 'WHCL', false);
+    await db.upsertTelegramGroupFromWebhook({
+      telegram_chat_id: oldChat.id, group_name: 'Other bot group', service: 'PSA', bot_id: 'PSA',
+    });
+    const incoming = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 24,
+      message: { message_id: 1, chat: newChat, migrate_from_chat_id: oldChat.id },
+    }));
+    assert.equal(incoming.status, 200);
+    const before = await db.listTelegramGroups();
+    assert.ok(before.some((group) => group.bot_id === 'WHCL'
+      && group.telegram_chat_id === String(newChat.id)));
+    const outgoing = await fetch(`${baseUrl}/api/telegram/whcl`, json('POST', {
+      update_id: 25,
+      message: { message_id: 10, chat: oldChat, migrate_to_chat_id: newChat.id },
+    }));
+    assert.equal(outgoing.status, 200);
+    assert.deepEqual(await db.listTelegramGroups(), before);
+    assert.equal((await db.getTarget('WHCL')).chat_id, String(newChat.id));
+    assert.equal((await db.listTelegramGroups({ botId: 'PSA' }))[0].telegram_chat_id,
+      String(oldChat.id));
   });
 });
 

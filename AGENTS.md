@@ -73,8 +73,20 @@
 > Telegram can only refresh a private user's handle after that user opens
 > Login_bot. A `chat not found` refresh retains cached data and prompts the user
 > to press Start; genuine Telegram API failures remain errors.
-> Managed-group membership refresh treats Telegram's 403 "bot was kicked" reply
-> as a stale membership, disables that group, and continues loading other groups.
+> Managed-group membership refresh treats Telegram's 403 "bot was kicked" and
+> 400 "chat not found" replies as a stale membership and disables that group.
+> Any other per-group Telegram error keeps the group, is logged, and does not
+> fail the list. Membership refresh uses one attempt per Telegram call with a
+> two-second timeout, retaining saved groups when Telegram stalls. Admin user
+> selection and a normal user's own Home load both refresh. A
+> `left_chat_member` or outgoing `migrate_to_chat_id` service message never
+> re-enables a group. Incoming migration notices still capture the new chat ID.
+> The scheduler also refreshes every enabled group for its own bot before
+> scheduled sends, so old stale rows retire without a user opening Home.
+> It cancels unsent polls for disabled groups; a `sending` claim is cancelled
+> only after ten minutes, and an uncertain send is never resent automatically.
+> Disabled groups are excluded from template generation, and the poll claim
+> function checks group membership before changing status.
 > `app_users.login_bot_verified_at`, not a prefilled `telegram_user_id`, proves
 > Login_bot enrollment. Poll-bot-observed migration IDs remain unverified until
 > a matching private Login_bot `/start`; OTP and sessions must fail closed until
@@ -321,7 +333,9 @@ Vercel Cron** for hosting/scheduling.
   port 3001 against live Supabase rows as a synthetic local admin. It skips
   Postgres startup schema patches, sets its sole DB session to
   `default_transaction_read_only=on`, and `src/server.js` rejects every unsafe
-  API method before repository/Telegram code runs. Use it for viewing/filtering
+  API method and every cron route (including GET/HEAD) before repository/Telegram
+  code runs. Group list requests skip live membership refresh and return saved
+  rows in this mode. Use it for viewing/filtering
   and Excel/CSV export verification only; mutation buttons must remain blocked.
   `npm run verify:local-readonly` confirms visible production rows and the
   read-only transaction. The configured Supabase login can still have write

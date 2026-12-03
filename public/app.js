@@ -1303,7 +1303,9 @@ async function loadManagedGroups() {
   const selectedUser = selectedAdminManagedUser();
   const groupUrl = currentUser?.role === 'admin' && selectedUser?.bot_id
     ? `/api/telegram-groups?bot_id=${encodeURIComponent(selectedUser.bot_id)}&refresh=1`
-    : '/api/telegram-groups';
+    : (currentUser?.role !== 'admin' && currentUser?.bot_id
+      ? '/api/telegram-groups?refresh=1'
+      : '/api/telegram-groups');
   const response = await fetch(groupUrl);
   if (response.status === 501) return;
   if (!response.ok) {
