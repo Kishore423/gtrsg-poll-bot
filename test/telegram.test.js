@@ -47,6 +47,25 @@ test('each Telegram edit attempt receives a fresh timeout signal', async () => {
   assert.deepEqual(delays, [250]);
 });
 
+test('membership refresh calls abort a Telegram request that never answers', async () => {
+  const methods = [];
+  const client = createTelegramClient({
+    tokens: { PRIMARY: 'test-token' },
+    fetchImpl: (url, { signal }) => {
+      methods.push(url.split('/').at(-1));
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  const options = { maxAttempts: 1, timeoutMs: 20 };
+  await assert.rejects(client.getMe('PRIMARY', options), { name: 'TimeoutError' });
+  await assert.rejects(client.call('PRIMARY', 'getChatMember', {
+    chat_id: -1001, user_id: 7,
+  }, options), { name: 'TimeoutError' });
+  assert.deepEqual(methods, ['getMe', 'getChatMember']);
+});
+
 test('a Telegram edit honours a 15 second flood wait inline', async () => {
   const delays = [];
   let calls = 0;

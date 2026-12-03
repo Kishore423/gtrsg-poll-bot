@@ -1282,10 +1282,10 @@ function createServer(db, telegram, options = {}) {
     if (refreshBotId && req.query.refresh === '1' && db.setTelegramGroupEnabledByChatAndBot) {
       let me = null;
       try {
-        me = await telegram.getMe(refreshBotId);
+        me = await telegram.getMe(refreshBotId, { maxAttempts: 1, timeoutMs: 2_000 });
       } catch (error) {
         // The saved list is still useful when the bot itself cannot be reached.
-        console.error(`Group refresh skipped for bot ${refreshBotId}:`, error.message);
+        console.error('Group refresh skipped for bot %s: %s', refreshBotId, error.message);
       }
       if (me) {
         const membershipRows = await Promise.all(groups.map(async (group) => {
@@ -1294,15 +1294,13 @@ function createServer(db, telegram, options = {}) {
             membership = await telegram.call(refreshBotId, 'getChatMember', {
               chat_id: group.telegram_chat_id,
               user_id: me.id,
-            });
+            }, { maxAttempts: 1, timeoutMs: 2_000 });
           } catch (error) {
             if (!botNoLongerInChat(error)) {
               // Keep the group and let other groups refresh; one unexpected
               // Telegram failure must not fail the whole list.
-              console.error(
-                `Membership check failed for group ${group.id} and bot ${refreshBotId}:`,
-                error.message,
-              );
+              console.error('Membership check failed for group %s and bot %s: %s',
+                group.id, refreshBotId, error.message);
               return group;
             }
             await db.setTelegramGroupEnabledByChatAndBot(

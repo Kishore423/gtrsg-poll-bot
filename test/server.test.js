@@ -1060,7 +1060,8 @@ test('admin group refresh scopes to one bot and disables stale memberships', asy
 
 test('group refresh disables "chat not found" groups and survives other Telegram errors', async () => {
   const db = createMemoryDb();
-  for (const [id, name] of [[-2001, 'Current group'], [-2002, 'Never joined'], [-2003, 'Telegram hiccup']]) {
+  for (const [id, name] of [[-2001, 'Current group'], [-2002, 'Never joined'],
+    [-2003, 'Telegram hiccup'], [-2004, 'Timed out']]) {
     await db.upsertTelegramGroupFromWebhook({
       telegram_chat_id: id, group_name: name, service: null, bot_id: 'bot-a',
     });
@@ -1075,6 +1076,7 @@ test('group refresh disables "chat not found" groups and survives other Telegram
       assert.equal(botId, 'bot-a');
       if (String(params.chat_id) === '-2002') throw telegramError(400, 'Bad Request: chat not found');
       if (String(params.chat_id) === '-2003') throw telegramError(400, 'Bad Request: something else');
+      if (String(params.chat_id) === '-2004') throw new DOMException('Telegram timed out', 'TimeoutError');
       return { status: 'member' };
     },
   };
@@ -1096,7 +1098,7 @@ test('group refresh disables "chat not found" groups and survives other Telegram
     assert.equal(own.status, 200);
     assert.deepEqual(
       (await own.json()).map((group) => group.group_name).sort(),
-      ['Current group', 'Telegram hiccup'],
+      ['Current group', 'Telegram hiccup', 'Timed out'],
     );
     // The admin view of the same bot no longer fails with a server error.
     const admin = await fetch(`${baseUrl}/api/telegram-groups?bot_id=bot-a&refresh=1`, {
@@ -1105,8 +1107,15 @@ test('group refresh disables "chat not found" groups and survives other Telegram
     assert.equal(admin.status, 200);
     assert.deepEqual(
       (await db.listTelegramGroups({ botId: 'bot-a' })).map((group) => group.group_name).sort(),
-      ['Current group', 'Telegram hiccup'],
+      ['Current group', 'Telegram hiccup', 'Timed out'],
     );
+    telegram.getMe = async () => { throw new DOMException('Telegram timed out', 'TimeoutError'); };
+    const unavailable = await fetch(`${baseUrl}/api/telegram-groups?refresh=1`, {
+      headers: { Authorization: 'Bearer user' },
+    });
+    assert.equal(unavailable.status, 200);
+    assert.deepEqual((await unavailable.json()).map((group) => group.group_name).sort(),
+      ['Current group', 'Telegram hiccup', 'Timed out']);
   } finally {
     await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }

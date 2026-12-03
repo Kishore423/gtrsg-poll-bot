@@ -24,8 +24,9 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
     throw new Error(`No Telegram bot token configured for bot ${botKey}`);
   }
 
-  async function call(botKey, method, params, { maxAttempts = 3 } = {}) {
+  async function call(botKey, method, params, { maxAttempts = 3, timeoutMs = null } = {}) {
     const isEdit = method === 'editMessageText';
+    const attemptTimeoutMs = timeoutMs ?? (isEdit ? 10_000 : null);
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
@@ -34,7 +35,7 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params || {}),
-          signal: isEdit ? AbortSignal.timeout(10_000) : undefined,
+          signal: attemptTimeoutMs == null ? undefined : AbortSignal.timeout(attemptTimeoutMs),
         });
         const body = await res.json();
         if (body.ok) return body.result;
@@ -136,8 +137,8 @@ function createTelegramClient({ tokens = {}, resolveToken = null, fetchImpl = fe
     return call(botKey, 'getWebhookInfo');
   }
 
-  async function getMe(botKey) {
-    return call(botKey, 'getMe');
+  async function getMe(botKey, options) {
+    return call(botKey, 'getMe', {}, options);
   }
 
   async function getChat(botKey, chatId) {

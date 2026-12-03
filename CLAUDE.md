@@ -156,7 +156,9 @@ Telegram bot OTP and a signed application session; roles are **admin | user**.
   retire stale rows whose removal webhook predates this behavior or never came.
   Telegram's 403 "bot was kicked" and 400 "chat not found" replies disable that
   stale group. Any other per-group Telegram error keeps the group, is logged,
-  and does not fail the rest of the list.
+  and does not fail the rest of the list. Membership refresh makes one attempt
+  per Telegram call with a two-second timeout, retaining saved groups if
+  Telegram stalls.
 - Task 8 migration: `npm run migrate:multi-tenant` creates/reuses WHCL and PSA
   bot records from `TELEGRAM_TOKEN_WHCL` / `TELEGRAM_TOKEN_PSA`, assigns legacy
   `telegram_groups.bot_id` service rows to `bot_ref`, and upserts the seed
