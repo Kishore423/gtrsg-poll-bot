@@ -5,6 +5,27 @@ const ExcelJS = require('exceljs');
 const { createMemoryDb } = require('../src/db/memory');
 const { createServer, _private: serverPrivate } = require('../src/server');
 
+test('release readiness stays private and fails closed when the database is unavailable', async () => {
+  await withServer(async ({ db, baseUrl }) => {
+    const probe = (token) => fetch(`${baseUrl}/api/release-readiness`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    db.isReleaseDatabaseReady = () => assert.fail('an unauthorized probe reached the database');
+    assert.equal((await probe('wrong')).status, 404);
+    for (const [check, status] of [
+      [async () => true, 204],
+      [async () => false, 503],
+      [async () => { throw new Error('database disconnected'); }, 503],
+    ]) {
+      db.isReleaseDatabaseReady = check;
+      const response = await probe('fixture');
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal(await response.text(), '');
+    }
+  }, { releaseReadinessToken: 'fixture' });
+});
+
 function makeTelegram() {
   const polls = [];
   const messages = [];

@@ -488,7 +488,11 @@ and disables administrator bypass. After approval, the deployment job checks
 the current `main` tip, downloads the artifact by ID, and verifies its SHA-256
 and embedded commit. It builds the extracted source with Vercel, stages the
 deployment, smoke-tests the staged URL, and rechecks the `main` tip before
-promoting. A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
+promoting. Staged and live smoke use a release-specific credential to check
+PostgreSQL access and execution rights for the four versioned functions used by
+webhook votes and weekly confirmations. Missing functions, grants, or database
+access fail smoke. This catalog check does not apply migrations or read poll data.
+A successful live smoke precedes the annotated `release-YYYY-MM-DD-N`
 tag. Promotion and recovery match Vercel's alias request type, target deployment
 ID, and request timestamp against the pre-promotion baseline. Before live smoke,
 the promotion must have succeeded and the live alias must point to the staged ID.

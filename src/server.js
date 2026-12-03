@@ -317,6 +317,20 @@ function createServer(db, telegram, options = {}) {
     res.redirect('/admin.html');
   });
 
+  app.get('/api/release-readiness', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!options.releaseReadinessToken || !safeEqual(
+      req.get('Authorization') || '', `Bearer ${options.releaseReadinessToken}`)) {
+      return res.status(404).end();
+    }
+    try {
+      const ready = await db.isReleaseDatabaseReady?.();
+      return res.status(ready === true ? 204 : 503).end();
+    } catch {
+      return res.status(503).end();
+    }
+  });
+
   app.get('/api/auth-config', (req, res) => {
     res.json({ required: !!options.requireAdminAuth, legacyEnabled: options.enableLegacyWorkflow !== false,
       demoPreview: !!options.demoPreview, localReadOnly: !!options.localReadOnly, provider: 'telegram' });
