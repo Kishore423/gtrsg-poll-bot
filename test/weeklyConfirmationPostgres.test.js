@@ -212,9 +212,17 @@ test('PostgreSQL keeps seven-day confirmation batches complete', {
     await assert.rejects(() => executingRepository.applyScheduledPollResponse(historicalVote),
       /function public\.apply_poll_response_v3\([^)]*\) does not exist/,
       'the new app must refuse the earlier database even though v2 exists');
+    // Votes restored by hand from screenshots have no webhook receipt. The
+    // bot-scoped migration attributes them to the poll's group bot.
+    // The persisted week's group sends through its PSA bot.
+    query(`insert into poll_response_events(event_id,scheduled_poll_id,telegram_poll_id,telegram_user_id,
+        qualifying_response,telegram_update_id,raw_payload)
+      values ('${persistedWeek[4].event}','${persistedWeek[4].poll}','poll-${persistedWeek[4].poll}',9950,true,
+        -202609280000201,to_jsonb('{"source":"manual_screenshot_reconciliation","rule":"r","event_date":"2026-09-25"}'::text))`);
     for (const file of migrations.filter((name) => name > versionedMigration)) {
       query(readFileSync(join(directory, file), 'utf8'));
     }
+    assert.equal(query('select bot_id from poll_response_events where telegram_update_id=-202609280000201'), 'PSA');
     assert.equal(query(`select to_regprocedure('${v3Signature}') is not null`), 't');
     assert.equal(await executingRepository.isReleaseDatabaseReady(), true,
       'the upgraded schema must pass using the app database role');

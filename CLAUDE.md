@@ -525,7 +525,11 @@ In `webhook_events`, `bot_update_id` is always the Telegram number. The
 nullable `telegram_update_id` preserves the older app's global conflict target
 for one bot per number. Vote history keeps the actual `telegram_update_id`
 and records the bot. The migration attributes existing vote history using its
-original webhook receipt. Resolve any reported missing receipt before cutover.
+original webhook receipt. Votes restored by hand from screenshots on
+2026-09-28 have no receipt; they use negative synthetic update IDs and a
+`manual_screenshot_reconciliation` source tag, so the migration attributes them
+to the bot that owns the poll's Telegram group. Any other unattributed vote
+still stops the migration. Resolve it before cutover.
 
 The new worker calls `apply_poll_response_v3` for managed votes and
 `begin_webhook_event_v2(bigint,text,text)` for other updates. Both require the
