@@ -564,8 +564,11 @@ Local verification: `npm run check`, `npm test`, and `npm run test:coverage`
 (`WEEKLY_CONFIRMATION_TEST_CONTAINER` unset); run `npm run test:integration`
 against a disposable network-isolated PostgreSQL container, `npm run test:e2e`
 against the seeded local preview, and `npm run test:smoke` with `E2E_BASE_URL`
-pointing to an approved deployment. Smoke requests are GET-only and never log
-in. The repository owner must add `VERCEL_TOKEN` to the `production`
+pointing to an approved deployment. A manual `npm run test:smoke` also needs
+`RELEASE_READINESS_TOKEN` set to the same release-specific value injected into
+that deployment; otherwise its database readiness check fails. Smoke requests
+are GET-only and never log in. The repository owner must add `VERCEL_TOKEN` to
+the `production`
 environment, create a Vercel Protection Bypass for Automation secret and add
 `VERCEL_AUTOMATION_BYPASS_SECRET` if staged URLs require it, and watch the
 first production run after the release PR and environment have been approved.
